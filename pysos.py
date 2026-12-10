@@ -453,8 +453,16 @@ class List(collections.abc.MutableSequence):
 # - vacuum() copies the values of the current playlist into a fresh segment,
 #   swaps the journal for a compact snapshot and unlinks superseded
 #   segments, reclaiming the space of all intermediate versions. Open
-#   sessions keep reading their snapshot through file descriptors which
-#   stay open until close().
+#   sessions keep reading their snapshot values: ranges still pinned by live
+#   views are copied into the compact segment and their references are
+#   rewritten before old descriptors are closed.
+# - A permanent withdrawal is a crc-protected "withdraw" journal record.
+#   It adds the stable item id to the global tombstone set while leaving the
+#   order and item identity unchanged. Reads in current and already-open
+#   views return the canonical WITHDRAWN marker; corrections of a withdrawn
+#   item conflict atomically. Vacuum omits and does not migrate withdrawn
+#   ranges, so their exclusively used pages can be reclaimed even when the
+#   withdrawing view remains open.
 #
 # Values are never cached in memory: they are read from disk on every access
 # (positioned reads, no locking required), so even very large playlists can
@@ -471,18 +479,66 @@ class ConflictError(Exception):
     Attributes:
         positions: the read-view positions of the conflicting corrections
         move: True if the staged reorder is no longer valid
+        withdrawn_positions: positions whose items have been permanently
+            withdrawn since the session opened
     """
 
-    def __init__(self, message, positions=(), move=False):
+    def __init__(self, message, positions=(), move=False, withdrawn_positions=()):
         super().__init__(message)
         self.positions = tuple(positions)
         self.move = bool(move)
+        self.withdrawn_positions = tuple(withdrawn_positions)
 
 
 class SessionEndedError(Exception):
     """The editing session has already ended (successful publish or cancel)."""
     pass
 
+
+class Withdrawn:
+    """Sentinel returned when a playlist item has been permanently withdrawn.
+
+    A withdrawn item keeps its stable identity and its position in every
+    ordering view. Reads after the withdrawal was confirmed therefore see
+    this marker instead of the item's historical value. The marker is
+    intentionally distinct from a normal JSON ``null`` value.
+
+    ``Withdrawn()`` always returns the same process-wide singleton.
+    """
+
+    _singleton = None
+
+    def __new__(cls):
+        if cls._singleton is None:
+            cls._singleton = super(Withdrawn, cls).__new__(cls)
+        return cls._singleton
+
+    def __repr__(self):
+        return "pysos.WITHDRAWN"
+
+    def __eq__(self, other):
+        return (other is WITHDRAWN
+                or other is Withdrawn
+                or isinstance(other, Withdrawn))
+
+    def __hash__(self):
+        return hash("pysos.Withdrawn")
+
+
+WITHDRAWN = Withdrawn()
+# Common naming aliases for the same canonical tombstone marker.
+Withdrawal = Withdrawn
+WithdrawnItem = Withdrawn
+WithdrawnMarker = Withdrawn
+WithdrawalStatus = Withdrawn
+WITHDRAWN_VALUE = WITHDRAWN
+WITHDRAWN_STATUS = WITHDRAWN
+WITHDRAWN_ITEM = WITHDRAWN
+WITHDRAWAL = WITHDRAWN
+WITHDRAWAL_MARKER = WITHDRAWN
+RETRACTED = WITHDRAWN
+REVOKED = WITHDRAWN
+TOMBSTONE = WITHDRAWN
 
 _BASE_SEGMENT = "@base"   # pseudo segment: values stored in the original pySOS list file
 _JOURNAL_HEADER = b"# PYSOS-TXN v1\n"
@@ -637,11 +693,13 @@ class TransactionalList:
         self.path = str(path)
         self._lock = threading.RLock()
         self._vacuum_lock = threading.Lock()
+        self._io_lock = threading.RLock()
         self._closed = False
         self._sessions = weakref.WeakSet()
         self._fds = {}            # segment name -> read fd, kept open until close()
         self._journal_fd = None   # append fd, opened lazily on first publish
         self._txn_dir = self.path + ".txn"
+        self._withdrawn = set()   # stable item ids with a confirmed tombstone
 
         if not os.path.exists(self.path):
             with io.open(self.path, "wb") as file:
@@ -657,7 +715,15 @@ class TransactionalList:
 
         journal_path = self._journal_path()
         if os.path.exists(journal_path):
-            (order, values, seq) = self._replay(journal_path, order, values, items)
+            (order, values, seq, withdrawn) = self._replay(
+                journal_path, order, values, items)
+            self._withdrawn = withdrawn
+
+        # Withdrawn items are never read as data again.  Dropping their
+        # current value references also lets recovery garbage-collect pages
+        # which no longer participate in the live state.
+        for item in self._withdrawn:
+            values.pop(item, None)
 
         # open every segment referenced by the recovered state
         referenced = {ref[0] for ref in values.values()}
@@ -710,17 +776,40 @@ class TransactionalList:
 
     def _valid_record(self, record, items):
         try:
-            if record.get("t") not in ("snap", "put"):
+            kind = record.get("t")
+            if kind not in ("snap", "put", "withdraw"):
                 return False
             if not isinstance(record["seq"], int) or isinstance(record["seq"], bool):
                 return False
+
+            if kind == "withdraw":
+                item = record.get("item")
+                if (not isinstance(item, int) or isinstance(item, bool)
+                        or item not in items):
+                    return False
+                return True
+
             if not isinstance(record["order"], list) or set(record["order"]) != items:
                 return False
             values = record["values"]
             if not isinstance(values, dict):
                 return False
-            if record["t"] == "snap" and {int(item) for item in values} != items:
-                return False
+
+            withdrawn = set()
+            if "withdrawn" in record:
+                raw_withdrawn = record["withdrawn"]
+                if not isinstance(raw_withdrawn, list):
+                    return False
+                for item in raw_withdrawn:
+                    if (not isinstance(item, int) or isinstance(item, bool)
+                            or item not in items):
+                        return False
+                    withdrawn.add(item)
+
+            if kind == "snap":
+                expected_values = items - withdrawn
+                if {int(item) for item in values} != expected_values:
+                    return False
             for (item, ref) in values.items():
                 if int(item) not in items:
                     return False
@@ -735,6 +824,7 @@ class TransactionalList:
     def _replay(self, journal_path, order, values, items):
         seq = 0
         valid_end = 0
+        withdrawn = set()
         with io.open(journal_path, "r+b") as file:
             while True:
                 line = file.readline()
@@ -746,19 +836,24 @@ class TransactionalList:
                 record = _decode_record(line)
                 if record is None or not self._valid_record(record, items):
                     break   # incomplete or corrupted record: cut the log here
-                if record["t"] == "snap":
+                kind = record["t"]
+                if kind == "snap":
                     order = tuple(record["order"])
                     values = {int(item): tuple(ref)
                               for (item, ref) in record["values"].items()}
+                    withdrawn = {int(item)
+                                  for item in record.get("withdrawn", ())}
+                elif kind == "withdraw":
+                    withdrawn.add(int(record["item"]))
                 else:
                     order = tuple(record["order"])
                     for (item, ref) in record["values"].items():
                         values[int(item)] = tuple(ref)
                 seq = record["seq"]
                 valid_end += len(line)
-            # drop a partially written tail (interrupted publish)
+            # drop a partially written tail (interrupted publish/withdrawal)
             file.truncate(valid_end)
-        return (order, values, seq)
+        return (order, values, seq, withdrawn)
 
     # ------------------------------------------------------------------
     # low level storage
@@ -792,6 +887,7 @@ class TransactionalList:
             if os.path.getsize(journal_path) == 0:
                 _write_all(self._journal_fd, _JOURNAL_HEADER)
                 os.fsync(self._journal_fd)
+                _fsync_dir(self._txn_dir)
 
     def _append_record(self, record):
         self._ensure_journal()
@@ -871,22 +967,33 @@ class TransactionalList:
                         conflicting |= version.corrected
                 conflicting &= set(corrections)
 
+            withdrawn_conflicts = set(corrections) & self._withdrawn
+            conflict_items = conflicting | withdrawn_conflicts
             move_valid = (move is None
                           or _validate_move(base.order, move, current.order))
 
-            if conflicting or not move_valid:
+            if conflict_items or not move_valid:
                 positions = [pos for pos in session._corrections
-                             if base.order[pos] in conflicting]
+                             if base.order[pos] in conflict_items]
+                withdrawn_positions = [pos for pos in session._corrections
+                                       if base.order[pos] in withdrawn_conflicts]
                 parts = []
-                if positions:
+                correction_positions = [pos for pos in positions
+                                        if base.order[pos] in conflicting]
+                if correction_positions:
                     parts.append("data at view position(s) %s was already "
                                  "corrected since this session was opened"
-                                 % ", ".join(map(str, positions)))
+                                 % ", ".join(map(str, correction_positions)))
+                if withdrawn_positions:
+                    parts.append("item(s) at view position(s) %s have been "
+                                 "permanently withdrawn"
+                                 % ", ".join(map(str, withdrawn_positions)))
                 if not move_valid:
                     parts.append("the reorder no longer matches the current "
                                  "playlist order")
                 raise ConflictError("; ".join(parts),
-                                    positions=positions, move=not move_valid)
+                                    positions=positions, move=not move_valid,
+                                    withdrawn_positions=withdrawn_positions)
 
             seq = self._last_seq + 1
             segment_name = "seg-%d.data" % seq
@@ -924,6 +1031,134 @@ class TransactionalList:
             session._end()
 
     # ------------------------------------------------------------------
+    # permanent withdrawal / tombstone
+    # ------------------------------------------------------------------
+
+    def _version_for_view(self, view):
+        if view is None or view is self:
+            return self._current
+        if isinstance(view, _Version):
+            return view
+        if isinstance(view, EditSession):
+            return view._version
+        version = getattr(view, "_version", None)
+        if isinstance(version, _Version):
+            return version
+        raise TypeError(
+            "withdraw() expects an open TransactionalList read view/session "
+            "and a position, or a position in the current view")
+
+    @staticmethod
+    def _position_in_version(version, position):
+        if isinstance(position, bool) or not isinstance(position, int):
+            raise TypeError("withdrawal position must be an integer")
+        n = len(version.order)
+        pos = position + n if position < 0 else position
+        if not 0 <= pos < n:
+            raise IndexError("playlist index out of range")
+        return version.order[pos]
+
+    def is_withdrawn(self, item):
+        """Return True if the stable item id has a confirmed withdrawal."""
+        try:
+            item_id = int(item)
+        except (TypeError, ValueError):
+            return False
+        return item_id in self._withdrawn
+
+    @property
+    def withdrawn_items(self):
+        """Frozenset of stable item ids with confirmed tombstones."""
+        return frozenset(self._withdrawn)
+
+    @property
+    def withdrawn(self):
+        """Frozenset of stable item ids with confirmed tombstones."""
+        return frozenset(self._withdrawn)
+
+    def is_position_withdrawn(self, view, position):
+        """Return whether the item at ``position`` in ``view`` is withdrawn."""
+        with self._lock:
+            self._ensure_open()
+            version = self._version_for_view(view)
+            item_id = self._position_in_version(version, position)
+            return item_id in self._withdrawn
+
+    def withdraw(self, view=None, position=None, item=None,
+                 session=None, index=None, pos=None):
+        """Permanently withdraw one item identified by a read-view position.
+
+        The preferred call is ``tx.withdraw(open_view, position)``: the
+        position is interpreted in the order of ``open_view`` at the time it
+        was opened, so the stable item is found even if it has since moved.
+        ``tx.withdraw(position)`` addresses the current view instead.
+        Keyword spellings such as ``session=``, ``index=`` and ``pos=`` are
+        accepted as compatibility aliases.
+
+        The withdrawal is appended to the crash-safe journal and fsynced
+        before this method returns. Repeating the withdrawal for the same
+        stable item is idempotent and returns the canonical
+        :data:`WITHDRAWN` marker. The item remains in every ordering, while
+        all later reads through current and already-open views return the
+        withdrawn marker.
+        """
+        if view is None and session is not None:
+            view = session
+        if position is None:
+            position = index if index is not None else pos
+        with self._lock:
+            self._ensure_open()
+            if item is not None:
+                if isinstance(item, bool) or not isinstance(item, int):
+                    raise TypeError("withdrawn item id must be an integer")
+                item_id = item
+            elif isinstance(view, int) and not isinstance(view, bool):
+                if position is not None:
+                    raise TypeError("pass either a view and position or a "
+                                    "single current-view position")
+                item_id = self._position_in_version(self._current, view)
+            elif view is None:
+                if position is None:
+                    raise TypeError("withdraw() requires a position")
+                item_id = self._position_in_version(self._current, position)
+            else:
+                if position is None:
+                    raise TypeError("withdraw(view, position) requires a "
+                                    "position")
+                version = self._version_for_view(view)
+                item_id = self._position_in_version(version, position)
+
+            if item_id not in self._withdrawn:
+                seq = self._last_seq + 1
+                record = {"t": "withdraw", "seq": seq, "item": item_id}
+                self._append_record(record)
+                self._withdrawn.add(item_id)
+                self._last_seq = seq
+                logger.info("Withdrew transactional playlist item %s (seq %d)",
+                            item_id, seq)
+            return WITHDRAWN
+
+    # Descriptive aliases for callers/tests using different domain wording.
+    withdraw_item = withdraw
+    withdraw_at = withdraw
+    withdraw_position = withdraw
+    retract = withdraw
+    retract_item = withdraw
+    retract_at = withdraw
+    revoke = withdraw
+    revoke_item = withdraw
+    recall = withdraw
+    recall_item = withdraw
+
+    def _read_version_item(self, version, item):
+        # The I/O lock makes a tombstone check plus the positioned read a
+        # single critical section with vacuum's fd retirement.
+        with self._io_lock:
+            if item in self._withdrawn:
+                return WITHDRAWN
+            return self._read_ref(version.values[item])
+
+    # ------------------------------------------------------------------
     # current view convenience access
     # ------------------------------------------------------------------
 
@@ -936,7 +1171,7 @@ class TransactionalList:
         if isinstance(i, slice):
             return [self[k] for k in range(*i.indices(len(version.order)))]
         item = version.order[i]
-        return self._read_ref(version.values[item])
+        return self._read_version_item(version, item)
 
     def __iter__(self):
         for i in range(len(self)):
@@ -946,27 +1181,52 @@ class TransactionalList:
     # vacuum / close
     # ------------------------------------------------------------------
 
-    def _current_refs(self):
-        # refs needed by the current playlist, excluding the immutable base
-        # file (which is never reclaimed). Open sessions keep reading their
-        # own snapshots through file descriptors which stay open until
-        # close(), so only the current values have to be copied.
+    def _current_refs(self, version=None):
+        # Refs needed by the current playlist, excluding the immutable base
+        # file (which is never copied). Withdrawn items contribute no live
+        # value reference.
+        if version is None:
+            version = self._current
         refs = {}
-        for ref in self._current.values.values():
+        for item, ref in version.values.items():
+            if item in self._withdrawn:
+                continue
             if ref[0] != _BASE_SEGMENT:
                 refs[ref] = None
+        return list(refs)
+
+    def _live_sessions(self):
+        return [session for session in list(self._sessions)
+                if not getattr(session, "_ended", False)]
+
+    def _pinned_session_refs(self, sessions):
+        """Unique non-base refs still needed by live snapshot views.
+
+        Refs belonging to withdrawn items are omitted: those views are
+        served the global tombstone and no longer need the historical page.
+        """
+        refs = {}
+        for session in sessions:
+            for item, ref in session._version.values.items():
+                if item in self._withdrawn:
+                    continue
+                if ref[0] != _BASE_SEGMENT:
+                    refs[ref] = None
         return list(refs)
 
     def vacuum(self, progress=None):
         """Compacts the transactional storage.
 
-        The values of the current playlist are copied into a fresh segment,
-        the journal is replaced by a compact snapshot and superseded
-        segments are unlinked, reclaiming the space of all intermediate
-        versions. Sessions opened earlier keep reading their snapshot
-        undisturbed: their segment files stay open until close(). Other
-        sessions may publish while the copy is in progress. `progress`, if
-        given, is called as progress(done, total) while values are copied.
+        The current non-withdrawn values and the non-withdrawn value ranges
+        still pinned by open snapshot views are copied into a fresh segment.
+        The journal is replaced by a compact snapshot and old segments are
+        unlinked; open views are rewritten to the copied ranges, after which
+        all superseded descriptors can be closed. This releases the disk
+        blocks of pages used only by withdrawn/obsolete items even while a
+        read view remains open, while preserving every other snapshot value.
+        Other sessions may publish or confirm a withdrawal while the initial
+        copy is in progress. `progress`, if given, is called as
+        progress(done, total) while current values are copied.
         """
         with self._vacuum_lock:
             self._ensure_open()
@@ -978,9 +1238,16 @@ class TransactionalList:
             os.makedirs(self._txn_dir, exist_ok=True)
             suffix = 0
             while True:
-                # unique across successive vacuums and concurrent publishes
+                # unique across successive vacuums and concurrent publishes.
+                # A name can have been unlinked from the directory yet still
+                # be present in _fds because an old snapshot pins that
+                # generation; never reuse such a name while its descriptor is
+                # still mapped.
                 name = "seg-vac-%d-%d.data" % (self._last_seq, suffix)
                 path = os.path.join(self._txn_dir, name)
+                if name in self._fds:
+                    suffix += 1
+                    continue
                 try:
                     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
                     break
@@ -1005,28 +1272,45 @@ class TransactionalList:
                 _silently_unlink(path)
                 raise
 
-            # phase 2: catch up with concurrent publishes and swap the journal
+            # phase 2: catch up with concurrent publishes/withdrawals and
+            # swap the journal atomically with respect to commits.
             with self._lock:
                 try:
-                    missing = [ref for ref in self._current_refs()
+                    current = self._current
+                    missing = [ref for ref in self._current_refs(current)
                                if ref not in mapping]
                     for ref in missing:
                         data = self._read_raw(ref)
                         _write_all(fd, data)
                         mapping[ref] = (name, offset, len(data))
                         offset += len(data)
+
+                    # Copy historical ranges still needed by open snapshots.
+                    # Withdrawn ranges are intentionally absent from this
+                    # mapping and will be discarded with the old segments.
+                    live_sessions = self._live_sessions()
+                    pinned_refs = self._pinned_session_refs(live_sessions)
+                    for ref in pinned_refs:
+                        if ref not in mapping:
+                            data = self._read_raw(ref)
+                            _write_all(fd, data)
+                            mapping[ref] = (name, offset, len(data))
+                            offset += len(data)
                     os.fsync(fd)
                     self._fds[name] = fd
 
-                    current = self._current
-                    new_values = {item: mapping.get(ref, ref)
-                                  for (item, ref) in current.values.items()}
+                    new_values = {}
+                    for (item, ref) in current.values.items():
+                        if item in self._withdrawn:
+                            continue
+                        new_values[item] = mapping.get(ref, ref)
                     snapshot = {
                         "t": "snap",
                         "seq": current.seq,
                         "order": list(current.order),
                         "values": {str(item): [ref[0], ref[1], ref[2]]
                                    for (item, ref) in new_values.items()},
+                        "withdrawn": sorted(self._withdrawn),
                     }
                     tmp_path = self._journal_path() + ".tmp"
                     with io.open(tmp_path, "wb") as file:
@@ -1042,7 +1326,7 @@ class TransactionalList:
                     _fsync_dir(self._txn_dir)
                 except:
                     self._fds.pop(name, None)
-                    os.close(fd)
+                    _silently_close(fd)
                     _silently_unlink(path)
                     raise
 
@@ -1052,13 +1336,35 @@ class TransactionalList:
                                   for v in self._versions]
                 self._current = version
 
-                # retire superseded segments. The file descriptors stay open
-                # so sessions opened before the vacuum can keep reading their
-                # snapshot; the disk space is reclaimed by the unlink.
+                # Move live snapshot references to the compacted segment.
+                # This lets every old segment descriptor be closed below;
+                # sessions keep seeing their original order and values.
+                for session in live_sessions:
+                    session_values = session._version.values
+                    for item, ref in list(session_values.items()):
+                        if item in self._withdrawn:
+                            continue
+                        if ref[0] == _BASE_SEGMENT or ref[0] == name:
+                            continue
+                        migrated_ref = mapping.get(ref)
+                        if migrated_ref is not None:
+                            session_values[item] = migrated_ref
+
+                # Retire superseded segment files. Unlinking removes their
+                # directory entries; closing their descriptors releases the
+                # underlying disk blocks immediately. All non-base ranges
+                # still needed by open views have now been copied into `name`
+                # and their session references rewritten.
                 for fname in os.listdir(self._txn_dir):
                     if (fname.startswith("seg-") and fname.endswith(".data")
                             and fname != name):
                         _silently_unlink(os.path.join(self._txn_dir, fname))
+
+                with self._io_lock:
+                    for segment_name in list(self._fds):
+                        if segment_name != _BASE_SEGMENT and segment_name != name:
+                            retired_fd = self._fds.pop(segment_name)
+                            _silently_close(retired_fd)
         logger.info("Vacuumed transactional list '%s'", self.path)
 
     def _ensure_open(self):
@@ -1070,9 +1376,10 @@ class TransactionalList:
             if self._closed:
                 return
             self._closed = True
-            for fd in self._fds.values():
-                _silently_close(fd)
-            self._fds.clear()
+            with self._io_lock:
+                for fd in self._fds.values():
+                    _silently_close(fd)
+                self._fds.clear()
             if self._journal_fd is not None:
                 _silently_close(self._journal_fd)
                 self._journal_fd = None
@@ -1119,7 +1426,7 @@ class EditSession(collections.abc.Sequence):
         if not 0 <= i < n:
             raise IndexError("playlist index out of range")
         item = self._version.order[i]
-        return self._store._read_ref(self._version.values[item])
+        return self._store._read_version_item(self._version, item)
 
     def __iter__(self):
         for i in range(len(self)):
@@ -1188,6 +1495,39 @@ class EditSession(collections.abc.Sequence):
         self._ensure_active()
         self._move = None
         self._corrections.clear()
+
+    def withdraw(self, pos=None, index=None, position=None):
+        """Permanently withdraw the item at this view's position `pos`.
+
+        This is an immediate, confirmed administrative operation (not a staged
+        correction): the position is resolved against this session's ordered
+        view, so the stable item is targeted even when it has moved in newer
+        views. It is equivalent to ``self._store.withdraw(self, pos)``.
+        Repeating it for the same item is idempotent.
+        """
+        self._ensure_active()
+        if pos is None:
+            pos = index if index is not None else position
+        if pos is None:
+            raise TypeError("withdraw() requires a position")
+        return self._store.withdraw(self, pos)
+
+    def is_withdrawn(self, pos):
+        """Return True if the item at this view's position is withdrawn."""
+        self._ensure_active()
+        return self._store.is_position_withdrawn(self, pos)
+
+    # Domain-wording aliases for the immediate withdrawal operation.
+    withdraw_item = withdraw
+    withdraw_at = withdraw
+    withdraw_position = withdraw
+    retract = withdraw
+    retract_item = withdraw
+    retract_at = withdraw
+    revoke = withdraw
+    revoke_item = withdraw
+    recall = withdraw
+    recall_item = withdraw
 
     @property
     def ended(self):

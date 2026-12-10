@@ -74,13 +74,52 @@ tx.close()
   invalidate a reorder, and a reorder never overwrites confirmed data.
 - On a conflict, `publish()` raises `pysos.ConflictError` and the session
   stays open (re-stage and retry, or `cancel()`).
-- Sessions opened earlier keep reading their snapshot undisturbed, even
-  across a `vacuum()`; new sessions see each published result at once.
+- Sessions opened earlier keep reading their ordinary snapshot values
+  undisturbed, even across a `vacuum()`; new sessions see each published
+  result at once. A permanent withdrawal is the deliberate global exception:
+  its tombstone is visible in every view after confirmation.
 - Confirmed publishes survive a sudden process exit; a partially written
   publish never takes effect. Unfinished sessions are not kept across
   restarts.
 - Values are read from disk on every access (never cached), so even very
   large lists can be edited and vacuumed with a small memory footprint.
+
+Permanent withdrawal (tombstones)
+---------------------------------
+
+An item can be permanently withdrawn without removing its position from the
+ordered playlist. The operation is addressed through an open read view and
+a position in that view, so it targets the stable item identity even if the
+item has since moved:
+
+```
+view = tx.begin()          # any open read view
+tx.withdraw(view, 2)       # withdraw the item at view position 2
+
+# Equivalent convenience call on the view itself:
+view.withdraw(2)
+
+tx[2] is pysos.WITHDRAWN  # True; the marker is distinct from JSON None
+```
+
+- Withdrawal is a confirmed, fsynced journal operation. Calling it again for
+  the same stable item is idempotent and returns the same marker.
+- The item remains in `len()` and in every view's original ordering. Reads
+  started after confirmation return `pysos.WITHDRAWN` for that item in both
+  newly opened views and views opened before the withdrawal.
+- Two values with identical content are separate stable items; withdrawing
+  one does not affect the other.
+- A withdrawn item can still be moved. A publish that stages a data
+  correction for a withdrawn item fails atomically with
+  `pysos.ConflictError`; the whole publish is rejected and the session stays
+  open.
+- Withdrawals survive process restarts through the journal and compact
+  snapshots. A truncated final journal record is ignored.
+- `tx.vacuum()` omits withdrawn values from the compacted segment and
+  reclaims segment pages used only by withdrawn/obsolete versions.
+  Descriptors still needed by open views for other items remain readable;
+  descriptors used only by withdrawn history are closed so their disk blocks
+  are released even while the old view object remains open.
 
 
 Performance
