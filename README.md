@@ -38,6 +38,51 @@ db.append('it is now saved in the file')
 ```
 
 
+Transactional list editing
+--------------------------
+
+`pysos.TransactionalList` opens an *existing* pySOS list file and adds
+multi-version, transactional editing on top of it. The original file is
+never modified: the editing state lives in a companion `<path>.txn`
+directory (a crash safe journal plus value segments). One instance can be
+shared by any number of threads.
+
+```
+import pysos
+tx = pysos.TransactionalList('somefile')
+
+session = tx.begin()          # ordered read view as of now
+len(session)
+session[2]                    # positional read
+session[1:4]                  # slices work too
+
+session.move(1, 3, 5)         # stage a reorder: move items [1,3) to gap 5
+session.set(2, 'new value')   # stage a data correction (view position)
+session.publish()             # confirms atomically, then the session ends
+
+tx.vacuum()                   # reclaim the space of superseded versions
+tx.close()
+```
+
+- Each publish confirms *one reorder and/or any number of data corrections*
+  atomically: if anything conflicts, nothing is applied.
+- A correction targets the item itself, even if it has since moved. It
+  conflicts only if another publish corrected the same item since the
+  session opened (correcting it back to its original value still counts).
+- A reorder stays valid while the moved segment, its former neighbours and
+  the target gap's neighbours are still in place. Data changes never
+  invalidate a reorder, and a reorder never overwrites confirmed data.
+- On a conflict, `publish()` raises `pysos.ConflictError` and the session
+  stays open (re-stage and retry, or `cancel()`).
+- Sessions opened earlier keep reading their snapshot undisturbed, even
+  across a `vacuum()`; new sessions see each published result at once.
+- Confirmed publishes survive a sudden process exit; a partially written
+  publish never takes effect. Unfinished sessions are not kept across
+  restarts.
+- Values are read from disk on every access (never cached), so even very
+  large lists can be edited and vacuumed with a small memory footprint.
+
+
 Performance
 -----------
 
