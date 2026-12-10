@@ -104,6 +104,8 @@ import io
 import os
 import os.path
 import bisect
+import hashlib
+import hmac
 import logging
 import collections.abc
 import shutil
@@ -463,6 +465,14 @@ class List(collections.abc.MutableSequence):
 #   item conflict atomically. Vacuum omits and does not migrate withdrawn
 #   ranges, so their exclusively used pages can be reclaimed even when the
 #   withdrawing view remains open.
+# - Named audit subscriptions read a separate append-only "stream" file: one
+#   self-contained, crc-framed event per successful publish (corrected items
+#   with their confirmed data, moved segment and full post-publish order) and
+#   per first withdrawal, with the values inlined. Each subscription name owns
+#   a durable, atomically replaced cursor plus the set of withdrawals it has
+#   confirmed. A vacuum compacts the stream only up to the slowest confirmed
+#   cursor, so an offline auditor keeps its unconfirmed backlog while space
+#   used solely by history every auditor confirmed is released.
 #
 # Values are never cached in memory: they are read from disk on every access
 # (positioned reads, no locking required), so even very large playlists can
@@ -492,6 +502,22 @@ class ConflictError(Exception):
 
 class SessionEndedError(Exception):
     """The editing session has already ended (successful publish or cancel)."""
+    pass
+
+
+class SubscriptionError(Exception):
+    """Base class for subscription (named audit stream) errors."""
+    pass
+
+
+class InvalidBatchError(SubscriptionError):
+    """A batch credential cannot confirm the subscription it was offered to.
+
+    Raised when the credential is malformed, was minted for another
+    subscription name, for another stored list, or its cryptographic
+    signature does not verify. It is never raised for a mere out-of-date
+    credential: retrying an older confirmation is a legal idempotent no-op.
+    """
     pass
 
 
@@ -540,8 +566,93 @@ RETRACTED = WITHDRAWN
 REVOKED = WITHDRAWN
 TOMBSTONE = WITHDRAWN
 
+
+class Batch:
+    """One bounded, indivisible chunk of a subscription catch-up read.
+
+    A batch is a plain sequence of stream records in commit order. Each
+    record is a dict describing one successful publish or one first
+    permanent withdrawal:
+
+    * publish record::
+
+          {"type": "put", "seq": 7,
+           "corrections": [{"item": 3, "value": "A2"}, ...],
+           "order": [4, 0, 3, ...],          # full order after the publish
+           "moved": [1, 2]}                  # only present when reordered
+
+    * withdrawal record::
+
+          {"type": "withdraw", "seq": 8, "item": 3, "order": [...]}
+
+    Once an item has been withdrawn and that withdrawal has been confirmed
+    by this subscription, later catch-up reads redact that item's older
+    corrections: the entry keeps its stable ``item`` id but carries
+    ``"withdrawn": true`` instead of the historical value. The record's
+    place in the stream, its reorder information and the other entries of
+    the same publish are all preserved.
+
+    A batch is never split across read boundaries: a read whose ``limit``
+    would cut a record simply returns fewer records.
+
+    Attributes:
+        subscription: the owning subscription name
+        start_seq: seq of the first record in the batch (exclusive cursor
+            before the batch); equal to ``end_seq`` for an empty batch
+        end_seq: seq of the last record in the batch, i.e. the position a
+            successful confirmation advances the subscription to
+        token: opaque credential required to confirm this exact boundary;
+            it is bound to the subscription name and cannot confirm another
+    """
+
+    def __init__(self, subscription, records, start_seq, end_seq, token):
+        self.subscription = subscription
+        self.records = list(records)
+        self.start_seq = start_seq
+        self.end_seq = end_seq
+        self.token = token
+
+    def __iter__(self):
+        return iter(self.records)
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, index):
+        return self.records[index]
+
+    def __bool__(self):
+        return bool(self.records)
+
+    @property
+    def cursor(self):
+        """The confirmation position this batch reaches (its last seq)."""
+        return self.end_seq
+
+    @property
+    def empty(self):
+        return not self.records
+
+    def confirm(self):
+        """Confirms this batch on its owning store.
+
+        Equivalent to ``store.confirm(subscription, token)``: retrying the
+        same confirmation does not move the cursor twice and an older
+        confirmation never moves it backwards.
+        """
+        return self._store.confirm(self.subscription, self.token)
+
+    def __repr__(self):
+        return ("Batch(subscription=%r, records=%d, %d -> %d)"
+                % (self.subscription, len(self.records),
+                   self.start_seq, self.end_seq))
+
 _BASE_SEGMENT = "@base"   # pseudo segment: values stored in the original pySOS list file
 _JOURNAL_HEADER = b"# PYSOS-TXN v1\n"
+_STREAM_HEADER = b"# PYSOS-STREAM v1\n"
+_STREAM_FILE = "stream"          # append-only, crc-framed record of every confirmed commit
+_STREAM_KEY_FILE = "stream.key"  # persistent secret signing batch credentials
+_SUBS_DIR = "subs"               # one cursor file per named subscription
 
 
 def _write_all(fd, data):
@@ -698,8 +809,26 @@ class TransactionalList:
         self._sessions = weakref.WeakSet()
         self._fds = {}            # segment name -> read fd, kept open until close()
         self._journal_fd = None   # append fd, opened lazily on first publish
+        self._stream_fd = None    # append fd for the subscription event stream
         self._txn_dir = self.path + ".txn"
         self._withdrawn = set()   # stable item ids with a confirmed tombstone
+
+        # Named audit subscriptions (see "Named subscriptions" below):
+        #   _stream_base_seq  seq before the first retained stream event
+        #   _stream_index     (offset, length, seq) per crc-framed stream line
+        #   _subscriptions    subscription name -> last *confirmed* seq
+        #   _anchors          subscription name -> seq at first use, kept
+        #                     separately so another name's confirmation can
+        #                     never move an unconfirmed subscription's start
+        #   _confirmed_withdrawn  name -> set of item ids whose withdrawal
+        #                     this subscription has confirmed (monotonic)
+        #   _stream_secret    persistent HMAC key for batch credentials
+        self._stream_base_seq = 0
+        self._stream_index = []
+        self._subscriptions = {}
+        self._anchors = {}
+        self._confirmed_withdrawn = {}
+        self._stream_secret = b""
 
         if not os.path.exists(self.path):
             with io.open(self.path, "wb") as file:
@@ -714,9 +843,10 @@ class TransactionalList:
         seq = 0
 
         journal_path = self._journal_path()
+        committed = []
         if os.path.exists(journal_path):
-            (order, values, seq, withdrawn) = self._replay(
-                journal_path, order, values, items)
+            (order, values, seq, withdrawn,
+             committed) = self._replay(journal_path, order, values, items)
             self._withdrawn = withdrawn
 
         # Withdrawn items are never read as data again.  Dropping their
@@ -725,8 +855,16 @@ class TransactionalList:
         for item in self._withdrawn:
             values.pop(item, None)
 
-        # open every segment referenced by the recovered state
+        # Open every segment referenced by the recovered state *before* the
+        # event stream is repaired: rebuilding a missing stream put event from
+        # the journal reads those very value segments back from disk.
         referenced = {ref[0] for ref in values.values()}
+        # journal records awaiting stream repair may also reference segments
+        # that no longer belong to the current values map
+        for record in committed:
+            if record["t"] == "put":
+                for ref in record["values"].values():
+                    referenced.add(ref[0])
         for segment in referenced:
             if segment != _BASE_SEGMENT and segment not in self._fds:
                 segment_path = os.path.join(self._txn_dir, segment)
@@ -735,13 +873,24 @@ class TransactionalList:
                                   % (journal_path, segment))
                 self._fds[segment] = os.open(segment_path, os.O_RDONLY)
 
+        # Recover (or create) the subscription event stream and cursors.
+        self._load_stream(committed)
+        self._load_subscriptions()
+
         # garbage collect leftovers of interrupted publishes/vacuums
         if os.path.isdir(self._txn_dir):
             for name in os.listdir(self._txn_dir):
-                if name == "journal.tmp" or (name.startswith("seg-")
-                                             and name.endswith(".data")
-                                             and name not in referenced):
+                if name in ("journal.tmp", "stream.tmp",
+                            _STREAM_KEY_FILE + ".tmp") or (
+                        name.startswith("seg-")
+                        and name.endswith(".data")
+                        and name not in referenced):
                     _silently_unlink(os.path.join(self._txn_dir, name))
+            subs_dir = self._subs_dir()
+            if os.path.isdir(subs_dir):
+                for name in os.listdir(subs_dir):
+                    if name.endswith(".tmp"):
+                        _silently_unlink(os.path.join(subs_dir, name))
 
         self._current = _Version(seq, order, values, frozenset())
         self._versions = [self._current]
@@ -822,9 +971,16 @@ class TransactionalList:
             return False
 
     def _replay(self, journal_path, order, values, items):
+        """Replays the journal and returns the recovered playlist state.
+
+        The returned ``committed`` list additionally holds every valid
+        non-snapshot record (``put``/``withdraw``) in commit order; the
+        subscription event stream uses it to repair a tail lost in a crash.
+        """
         seq = 0
         valid_end = 0
         withdrawn = set()
+        committed = []
         with io.open(journal_path, "r+b") as file:
             while True:
                 line = file.readline()
@@ -843,17 +999,22 @@ class TransactionalList:
                               for (item, ref) in record["values"].items()}
                     withdrawn = {int(item)
                                   for item in record.get("withdrawn", ())}
+                    # a compact snapshot replaces all earlier journal history,
+                    # so nothing before it can be needed to repair the stream
+                    committed = []
                 elif kind == "withdraw":
                     withdrawn.add(int(record["item"]))
+                    committed.append(record)
                 else:
                     order = tuple(record["order"])
                     for (item, ref) in record["values"].items():
                         values[int(item)] = tuple(ref)
+                    committed.append(record)
                 seq = record["seq"]
                 valid_end += len(line)
             # drop a partially written tail (interrupted publish/withdrawal)
             file.truncate(valid_end)
-        return (order, values, seq, withdrawn)
+        return (order, values, seq, withdrawn, committed)
 
     # ------------------------------------------------------------------
     # low level storage
@@ -916,6 +1077,377 @@ class TransactionalList:
         self._fds[name] = os.open(path, os.O_RDONLY)
         _fsync_dir(self._txn_dir)
         return refs
+
+    # ------------------------------------------------------------------
+    # named subscription event stream (low level storage)
+    # ------------------------------------------------------------------
+    #
+    # The stream is an append-only, crc-framed companion of the journal.
+    # One line is one record:
+    #   {"t":"base","seq":N}        floor marker: all events with seq <= N
+    #                               have been compacted away
+    #   {"t":"put","seq":N,         a successful publish:
+    #     "corrections":[[id,value], ...],  the items actually corrected,
+    #                               with the data confirmed by this publish
+    #     "moved":[...],            present only when the publish reordered
+    #                               the playlist: the moved segment ids
+    #     "order":[...]}            the full playlist order after the publish
+    #   {"t":"withdraw","seq":N,"item":id,"order":[...]}
+    #                               first permanent withdrawal of one item
+    #
+    # Values are inlined so the stream stays self-contained: a vacuum may
+    # delete the value segments referenced by the journal without touching
+    # history that offline subscriptions still have to catch up on. A torn
+    # final line is discarded, and any fully committed journal record whose
+    # stream event is missing (the crash happened between the two fsyncs) is
+    # reconstructed from the journal during open.
+
+    def _stream_path(self):
+        return os.path.join(self._txn_dir, _STREAM_FILE)
+
+    def _subs_dir(self):
+        return os.path.join(self._txn_dir, _SUBS_DIR)
+
+    def _stream_key_path(self):
+        return os.path.join(self._txn_dir, _STREAM_KEY_FILE)
+
+    def _load_stream_secret(self):
+        path = self._stream_key_path()
+        if os.path.exists(path):
+            try:
+                with io.open(path, "rb") as file:
+                    secret = file.read()
+                if len(secret) >= 16:
+                    self._stream_secret = secret
+                    return
+            except OSError:
+                pass
+        # first ever subscription use: mint and durably persist a secret
+        self._stream_secret = os.urandom(32)
+        os.makedirs(self._txn_dir, exist_ok=True)
+        tmp_path = path + ".tmp"
+        with io.open(tmp_path, "wb") as file:
+            file.write(self._stream_secret)
+            file.flush()
+            os.fsync(file.fileno())
+        os.rename(tmp_path, path)
+        _fsync_dir(self._txn_dir)
+
+    def _put_record_from_journal(self, record):
+        """Rebuilds a self-contained stream put event from a journal record.
+
+        Journal put records address their values through segment references;
+        the stream inlines the actual data instead, which is read back here.
+        """
+        corrections = []
+        for (raw_item, ref) in record["values"].items():
+            item = int(raw_item)
+            value = self._read_ref(tuple(ref))
+            corrections.append([item, value])
+        event = {
+            "t": "put",
+            "seq": record["seq"],
+            "corrections": corrections,
+            "order": [int(item) for item in record["order"]],
+        }
+        return event
+
+    def _load_stream(self, committed):
+        """Opens/repairs the event stream and indexes its crc-framed lines.
+
+        Only frame metadata (offset, length, seq) is kept in memory; event
+        bodies are read back from disk on every catch-up read, preserving the
+        small-memory-footprint design of the rest of the module.
+        """
+        path = self._stream_path()
+        base_seq = 0
+        index = []
+        valid_end = 0
+        if os.path.exists(path):
+            with io.open(path, "r+b") as file:
+                while True:
+                    line = file.readline()
+                    if line == b"":
+                        break
+                    if line.startswith(b"#") and line.endswith(b"\n"):
+                        valid_end += len(line)   # header / comment
+                        continue
+                    record = _decode_record(line)
+                    if record is None:
+                        break   # torn final write: cut the stream here
+                    kind = record.get("t")
+                    if kind == "base":
+                        base_seq = int(record["seq"])
+                        index = []
+                    elif kind in ("put", "withdraw"):
+                        offset = valid_end
+                        index.append((offset, len(line), int(record["seq"])))
+                    else:
+                        break
+                    valid_end += len(line)
+                file.truncate(valid_end)
+
+        # Repair a tail lost between the journal fsync and the stream fsync:
+        # any committed journal record newer than the last stream event can
+        # be reconstructed whole. Records at or below the floor were already
+        # compacted into the base marker and must not come back.
+        last_stream_seq = index[-1][2] if index else base_seq
+        missing = [record for record in committed
+                   if int(record["seq"]) > last_stream_seq]
+        if missing:
+            self._ensure_stream()
+            for record in missing:
+                if record["t"] == "put":
+                    event = self._put_record_from_journal(record)
+                else:
+                    event = {
+                        "t": "withdraw",
+                        "seq": int(record["seq"]),
+                        "item": int(record["item"]),
+                        "order": self._order_at_seq(
+                            int(record["seq"]), committed),
+                    }
+                self._append_stream_line(_encode_record(event))
+            base_seq, index = self._scan_stream_index(path)
+
+        self._stream_base_seq = base_seq
+        self._stream_index = index
+
+    def _order_at_seq(self, seq, committed):
+        """Full playlist order produced by the journal record with this seq."""
+        for record in committed:
+            if int(record["seq"]) == seq and record["t"] == "put":
+                return [int(item) for item in record["order"]]
+        # a withdrawal never changes the order: take the preceding put/snap
+        current = None
+        for record in committed:
+            if record["t"] == "put":
+                current = [int(item) for item in record["order"]]
+            if int(record["seq"]) == seq:
+                return list(current) if current is not None else []
+        return list(self._current.order)
+
+    def _scan_stream_index(self, path):
+        base_seq = 0
+        index = []
+        offset = 0
+        with io.open(path, "rb") as file:
+            while True:
+                line = file.readline()
+                if line == b"":
+                    break
+                if line.startswith(b"#"):
+                    offset += len(line)
+                    continue
+                record = _decode_record(line)
+                if record is None:
+                    break
+                if record.get("t") == "base":
+                    base_seq = int(record["seq"])
+                    index = []
+                else:
+                    index.append((offset, len(line), int(record["seq"])))
+                offset += len(line)
+        return base_seq, index
+
+    def _ensure_stream(self):
+        if self._stream_fd is None:
+            os.makedirs(self._txn_dir, exist_ok=True)
+            path = self._stream_path()
+            self._stream_fd = os.open(path,
+                                      os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+            if os.path.getsize(path) == 0:
+                _write_all(self._stream_fd, _STREAM_HEADER)
+                os.fsync(self._stream_fd)
+                _fsync_dir(self._txn_dir)
+        if not self._stream_secret:
+            self._load_stream_secret()
+
+    def _append_stream_line(self, line):
+        """Appends one crc-framed, fsynced line and indexes it in memory."""
+        self._ensure_stream()
+        end = os.path.getsize(self._stream_path())
+        _write_all(self._stream_fd, line)
+        os.fsync(self._stream_fd)
+        # decode just enough to recover the seq for the in-memory index
+        record = _decode_record(line)
+        self._stream_index.append((end, len(line), int(record["seq"])))
+
+    def _append_stream_event(self, event):
+        self._append_stream_line(_encode_record(event))
+
+    def _read_stream_event(self, index_entry):
+        (_offset, length, seq) = index_entry
+        fd = os.open(self._stream_path(), os.O_RDONLY)
+        try:
+            data = _pread(fd, length, _offset)
+        finally:
+            os.close(fd)
+        record = _decode_record(data)
+        if record is None:
+            raise IOError("corrupted subscription stream record at seq %d" % seq)
+        return record
+
+    def _compact_stream_locked(self):
+        """Rewrites the stream keeping only records above every cursor.
+
+        Must run while holding the commit lock (so no event is appended and
+        no cursor moves concurrently). The floor is the minimum confirmed
+        position across all subscriptions: the slowest auditor determines
+        how much history must survive. The retained records are copied
+        verbatim (their crc frames stay valid) behind a fresh ``base``
+        marker and the file is atomically replaced, so a crash before the
+        rename leaves the previous stream fully intact.
+        """
+        path = self._stream_path()
+        if not os.path.exists(path):
+            return
+        if self._subscriptions:
+            floor = min(self._subscriptions.values())
+        else:
+            floor = self._last_seq
+        retained = [entry for entry in self._stream_index
+                    if entry[2] > floor]
+
+        tmp_path = path + ".tmp"
+        with io.open(tmp_path, "wb") as out:
+            out.write(_STREAM_HEADER)
+            out.write(_encode_record({"t": "base", "seq": floor}))
+            if retained:
+                with io.open(path, "rb") as src:
+                    for (offset, length, _seq) in retained:
+                        src.seek(offset)
+                        line = src.read(length)
+                        if _decode_record(line) is None:
+                            raise IOError("cannot compact corrupted stream")
+                        out.write(line)
+            out.flush()
+            os.fsync(out.fileno())
+        os.rename(tmp_path, path)
+        if self._stream_fd is not None:
+            _silently_close(self._stream_fd)
+            self._stream_fd = os.open(path,
+                                      os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        _fsync_dir(self._txn_dir)
+        self._stream_base_seq, self._stream_index = self._scan_stream_index(path)
+
+    # -- named subscription cursors -------------------------------------
+
+    def _subscription_path(self, name):
+        return os.path.join(self._subs_dir(), name)
+
+    def _load_subscriptions(self):
+        subs = {}
+        anchors = {}
+        withdrawn = {}
+        directory = self._subs_dir()
+        if os.path.isdir(directory):
+            for name in os.listdir(directory):
+                if name.endswith(".tmp"):
+                    _silently_unlink(os.path.join(directory, name))
+                    continue
+                (seq, tombstones) = self._read_cursor(
+                    os.path.join(directory, name))
+                subs[name] = seq
+                # a freshly opened process has not confirmed anything itself;
+                # the durable value doubles as the resume (anchor) position
+                anchors[name] = seq
+                withdrawn[name] = tombstones
+        self._subscriptions = subs
+        self._anchors = anchors
+        self._confirmed_withdrawn = withdrawn
+
+    def _read_cursor(self, path):
+        """Reads a durable cursor as ``(seq, confirmed_withdrawn_ids)``.
+
+        Two on-disk shapes are accepted: a legacy bare integer (a cursor with
+        no separately recorded tombstones) and a JSON object
+        ``{"seq": N, "withdrawn": [ids]}``. A torn/partial write means
+        position 0 with no confirmed withdrawal.
+
+        The cursor file is replaced atomically on every confirmation, so a
+        partially persisted replacement must never make a subscription skip
+        records: the safe interpretation of anything unreadable is the
+        beginning of the retained stream, and no record above it is dropped.
+        A withdrawal confirmation is itself monotonic and irreversible, so
+        it is recorded separately from the movable cursor.
+        """
+        try:
+            with io.open(path, "rb") as file:
+                data = file.read()
+            text = data.decode("utf8").strip()
+            if not text:
+                return (0, set())
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                doc = None
+            if isinstance(doc, dict):
+                raw_seq = doc.get("seq", 0)
+                seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+                tombstones = set()
+                for item in doc.get("withdrawn", ()):
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        tombstones.add(item)
+                return (max(seq, 0), tombstones)
+            # legacy bare-integer cursor file
+            value = int(text)
+            return (max(value, 0), set())
+        except (OSError, UnicodeDecodeError, ValueError):
+            return (0, set())
+
+    def _write_cursor(self, name, seq, withdrawn=None):
+        directory = self._subs_dir()
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        payload = {"seq": int(seq),
+                   "withdrawn": sorted(set() if withdrawn is None
+                                       else withdrawn)}
+        tmp_path = path + ".tmp"
+        with io.open(tmp_path, "w", encoding="utf8") as file:
+            file.write(json.dumps(payload, ensure_ascii=False))
+            file.flush()
+            os.fsync(file.fileno())
+        os.rename(tmp_path, path)
+        _fsync_dir(directory)
+
+    # -- batch credentials ----------------------------------------------
+
+    def _mint_token(self, name, end_seq):
+        """Signs an opaque, tamper-evident credential for one batch boundary.
+
+        The signature binds the credential to this stored list (path), the
+        subscription name and the batch's end sequence, so a credential
+        minted for one subscription can never confirm another one.
+        """
+        payload = "%s\0%s\0%d" % (self.path, name, int(end_seq))
+        digest = hmac.new(self._stream_secret, payload.encode("utf8"),
+                          hashlib.sha256).hexdigest()
+        return "%s|%d|%s" % (name, int(end_seq), digest)
+
+    def _check_token(self, name, token):
+        """Validates a credential against this subscription name.
+
+        Returns the signed end sequence. Raises InvalidBatchError for any
+        credential that is malformed, belongs to another subscription or
+        fails its signature check.
+        """
+        if not isinstance(token, str) or token.count("|") != 2:
+            raise InvalidBatchError("malformed batch credential")
+        (signed_name, signed_seq, digest) = token.split("|")
+        if signed_name != name:
+            raise InvalidBatchError(
+                "batch credential belongs to another subscription")
+        try:
+            end_seq = int(signed_seq)
+        except ValueError:
+            raise InvalidBatchError("malformed batch credential")
+        payload = "%s\0%s\0%d" % (self.path, name, end_seq)
+        expected = hmac.new(self._stream_secret, payload.encode("utf8"),
+                            hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(digest, expected):
+            raise InvalidBatchError("batch credential signature does not match")
+        return end_seq
 
     # ------------------------------------------------------------------
     # sessions
@@ -1028,6 +1560,23 @@ class TransactionalList:
             self._versions.append(version)
             self._current = version
             self._last_seq = seq
+
+            # The journal fsync above already makes the publish durable; the
+            # self-contained stream event follows. A crash in between loses
+            # nothing: the next open rebuilds this exact event from the
+            # journal, so one successful publish always yields exactly one
+            # stream record.
+            event = {
+                "t": "put",
+                "seq": seq,
+                "corrections": [[item, corrections[item]]
+                                for item in sorted(corrections)],
+                "order": list(new_order),
+            }
+            if move is not None:
+                event["moved"] = list(base.order[move[0]:move[1]])
+            self._append_stream_event(event)
+
             session._end()
 
     # ------------------------------------------------------------------
@@ -1134,6 +1683,14 @@ class TransactionalList:
                 self._append_record(record)
                 self._withdrawn.add(item_id)
                 self._last_seq = seq
+                # a first withdrawal is itself one stream record; repeated
+                # withdrawals are idempotent and deliberately emit nothing
+                self._append_stream_event({
+                    "t": "withdraw",
+                    "seq": seq,
+                    "item": item_id,
+                    "order": list(self._current.order),
+                })
                 logger.info("Withdrew transactional playlist item %s (seq %d)",
                             item_id, seq)
             return WITHDRAWN
@@ -1149,6 +1706,222 @@ class TransactionalList:
     revoke_item = withdraw
     recall = withdraw
     recall_item = withdraw
+
+    # ------------------------------------------------------------------
+    # named subscriptions (audit event streams)
+    # ------------------------------------------------------------------
+    #
+    # A named subscription is an independent, durable reader position over
+    # the stream of confirmed commits. The first time a name is used it
+    # starts keeping score *after* whatever has already been published at
+    # that moment; reopening the same name resumes exactly where its last
+    # confirmation left off, even after a vacuum or a process restart.
+    #
+    # Reading never advances the position. A read returns at most `limit`
+    # whole records (a record is never split over a batch boundary) and an
+    # opaque credential bound to the subscription name; the auditor confirms
+    # the credential after processing the batch. Confirmation is idempotent
+    # and monotonic: retrying the same token moves nothing, an older token
+    # can never move the cursor backwards, and another subscription's token
+    # is rejected outright.
+
+    @staticmethod
+    def _validate_subscription_name(name):
+        if not isinstance(name, str) or not name:
+            raise ValueError("subscription name must be a non-empty string")
+        if name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+            raise ValueError("invalid subscription name %r" % name)
+
+    def subscribe(self, name):
+        """Opens (or resumes) the named audit subscription.
+
+        On first use the subscription is anchored after the currently
+        published state: it only sees commits confirmed from now on. Using
+        the same name again resumes from the position reached by its last
+        durable confirmation. The returned :class:`Subscription` is a thin
+        handle; its state lives in the storage and is shared by every handle
+        and every process using the same name.
+        """
+        self._validate_subscription_name(name)
+        with self._lock:
+            self._ensure_open()
+            self._ensure_stream()
+            if name not in self._subscriptions:
+                # anchor after the state already published at first use.
+                # The anchor is kept apart from the confirmed cursor: reads
+                # start at the cursor, and only an explicit confirmation of
+                # this name may advance it.
+                anchor = self._last_seq
+                self._anchors[name] = anchor
+                self._subscriptions[name] = anchor
+                self._confirmed_withdrawn.setdefault(name, set())
+                self._write_cursor(name, anchor, self._confirmed_withdrawn[name])
+            return Subscription(self, name)
+
+    # descriptive aliases
+    open_subscription = subscribe
+    open_subscriber = subscribe
+    subscription = subscribe
+    subscriber = subscribe
+
+    def subscription_cursor(self, name):
+        """Seq up to which the named subscription has durably confirmed."""
+        self._validate_subscription_name(name)
+        with self._lock:
+            self._ensure_open()
+            if name not in self._subscriptions:
+                raise KeyError("unknown subscription %r" % name)
+            return self._subscriptions[name]
+
+    def _redact_event(self, event, confirmed_withdrawn):
+        """Applies the post-confirmation withdrawal redaction to one event.
+
+        A subscription that has already confirmed the withdrawal of an item
+        must no longer be handed that item's historical data: older
+        corrections of the item are reduced to their stable id plus the
+        withdrawn status. The commit's ordering, reorder info and the other
+        items of the same publish are untouched.
+        """
+        event = dict(event)
+        if event["t"] == "put":
+            corrections = []
+            for entry in event["corrections"]:
+                item = int(entry[0])
+                if item in confirmed_withdrawn:
+                    corrections.append({"item": item, "withdrawn": True})
+                else:
+                    corrections.append({"item": item, "value": entry[1]})
+            event["corrections"] = corrections
+        return event
+
+    @staticmethod
+    def _public_event(event):
+        """Converts a stored stream event into the documented public record."""
+        seq = int(event["seq"])
+        order = [int(item) for item in event.get("order", ())]
+        if event["t"] == "withdraw":
+            return {"type": "withdraw", "seq": seq,
+                    "item": int(event["item"]), "order": order}
+        record = {"type": "put", "seq": seq,
+                  "corrections": list(event["corrections"]),
+                  "order": order}
+        if "moved" in event:
+            record["moved"] = [int(item) for item in event["moved"]]
+        return record
+
+    def read_subscription(self, name, limit=100):
+        """Returns the next batch of unconfirmed records for a subscription.
+
+        At most ``limit`` whole records are returned (records are never
+        split), in the list's actual commit order. Reading does not change
+        any progress: call :meth:`confirm_subscription` once the batch has
+        been processed. An empty batch is returned when the subscription has
+        caught up.
+        """
+        self._validate_subscription_name(name)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("batch limit must be a positive integer")
+        with self._lock:
+            self._ensure_open()
+            self._ensure_stream()
+            if name not in self._subscriptions:
+                raise KeyError("unknown subscription %r; call subscribe() first"
+                               % name)
+            cursor = self._subscriptions[name]
+            # never hand back events already compacted below the floor
+            start = max(cursor, self._stream_base_seq)
+            entries = [entry for entry in self._stream_index
+                       if entry[2] > start][:limit]
+            # redaction is driven by the withdrawals this subscription has
+            # durably confirmed, not by the (possibly rewound) live cursor
+            confirmed_withdrawn = set(self._confirmed_withdrawn.get(name, ()))
+            records = []
+            end_seq = cursor
+            for index_entry in entries:
+                event = self._read_stream_event(index_entry)
+                event = self._redact_event(event, confirmed_withdrawn)
+                records.append(self._public_event(event))
+                end_seq = index_entry[2]
+            token = self._mint_token(name, end_seq)
+            batch = Batch(name, records, cursor, end_seq, token)
+            batch._store = self
+            return batch
+
+    # read-side aliases
+    read = read_subscription
+    catch_up = read_subscription
+    pull = read_subscription
+    fetch = read_subscription
+
+    def _withdrawals_in_range(self, after_seq, up_to_seq):
+        """Item ids withdrawn by stream records in ``(after_seq, up_to_seq]``."""
+        items = set()
+        for (off, length, seq) in self._stream_index:
+            if seq <= after_seq:
+                continue
+            if seq > up_to_seq:
+                break
+            event = self._read_stream_event((off, length, seq))
+            if event["t"] == "withdraw":
+                items.add(int(event["item"]))
+        return items
+
+    def confirm_subscription(self, name, token):
+        """Durably confirms a batch previously read by this subscription.
+
+        The credential must have been minted for ``name`` on this stored
+        list; another subscription's credential raises
+        :class:`InvalidBatchError`. Progress moves only forwards: retrying
+        the same confirmation returns the current position without changing
+        it again, and an out-of-date credential cannot roll it backwards.
+        The new cursor (and any withdrawal confirmed by this batch) is
+        fsynced before this method returns, so a sudden process exit after a
+        successful confirmation keeps it valid.
+        """
+        self._validate_subscription_name(name)
+        with self._lock:
+            self._ensure_open()
+            self._ensure_stream()
+            if name not in self._subscriptions:
+                raise KeyError("unknown subscription %r; call subscribe() first"
+                               % name)
+            end_seq = self._check_token(name, token)
+            current = self._subscriptions[name]
+            if end_seq > current:
+                # remember every withdrawal covered by the newly confirmed
+                # range; this set is monotonic and survives a cursor rewind
+                newly_withdrawn = self._withdrawals_in_range(current, end_seq)
+                tombstones = set(self._confirmed_withdrawn.get(name, ()))
+                tombstones |= newly_withdrawn
+                self._confirmed_withdrawn[name] = tombstones
+                self._write_cursor(name, end_seq, tombstones)
+                self._subscriptions[name] = end_seq
+            # end_seq == current: idempotent retry; end_seq < current: stale
+            # confirmation, ignored. Neither changes the durable cursor.
+            return self._subscriptions[name]
+
+    # confirmation aliases
+    confirm = confirm_subscription
+    ack = confirm_subscription
+    acknowledge = confirm_subscription
+
+    def close_subscription(self, name):
+        """Closes a subscription handle's bookkeeping without deleting state.
+
+        The durable cursor is intentionally kept: reopening the same name
+        later resumes from its last confirmation. This method only verifies
+        the subscription exists and is provided for handle symmetry.
+        """
+        self._validate_subscription_name(name)
+        with self._lock:
+            self._ensure_open()
+            if name not in self._subscriptions:
+                raise KeyError("unknown subscription %r" % name)
+
+    def subscriptions(self):
+        """Tuple of the durable subscription names currently registered."""
+        with self._lock:
+            return tuple(sorted(self._subscriptions))
 
     def _read_version_item(self, version, item):
         # The I/O lock makes a tombstone check plus the positioned read a
@@ -1323,6 +2096,16 @@ class TransactionalList:
                         os.close(self._journal_fd)
                     self._journal_fd = os.open(self._journal_path(),
                                                os.O_WRONLY | os.O_APPEND)
+
+                    # Compact the subscription stream as well, in the same
+                    # critical section. Its floor is the *minimum* confirmed
+                    # cursor: history one auditor still owes is preserved even
+                    # if the other auditor is fully caught up. History every
+                    # subscription has confirmed is dropped here, and because
+                    # the stream inlines its values, the disk space of the old
+                    # data used only by that history is released - even while
+                    # a subscriber stays offline with newer unconfirmed work.
+                    self._compact_stream_locked()
                     _fsync_dir(self._txn_dir)
                 except:
                     self._fds.pop(name, None)
@@ -1383,6 +2166,9 @@ class TransactionalList:
             if self._journal_fd is not None:
                 _silently_close(self._journal_fd)
                 self._journal_fd = None
+            if self._stream_fd is not None:
+                _silently_close(self._stream_fd)
+                self._stream_fd = None
             logger.info("Closed transactional list '%s'", self.path)
 
     def __enter__(self):
@@ -1569,6 +2355,55 @@ class EditSession(collections.abc.Sequence):
     def __exit__(self, exc_type, exc_value, traceback):
         if not self._ended:
             self.cancel()
+
+
+class Subscription:
+    """A named, durable reader position over the commit event stream.
+
+    Handles are cheap and interchangeable: two handles opened with the same
+    name (in the same process or after a restart) share one durable cursor.
+    Reading through a handle never moves that cursor; only a confirmed batch
+    does. A handle does not pin any storage on its own, so it needs no
+    explicit close, though it may be used as a context manager.
+    """
+
+    def __init__(self, store, name):
+        self._store = store
+        self.name = name
+
+    def read(self, limit=100):
+        """Returns the next batch; see TransactionalList.read_subscription."""
+        return self._store.read_subscription(self.name, limit)
+
+    # read-side aliases
+    catch_up = read
+    pull = read
+    fetch = read
+
+    def confirm(self, token):
+        """Confirms a batch read through this (or an equal-named) handle."""
+        return self._store.confirm_subscription(self.name, token)
+
+    ack = confirm
+    acknowledge = confirm
+
+    @property
+    def cursor(self):
+        """Last durably confirmed seq for this subscription name."""
+        return self._store.subscription_cursor(self.name)
+
+    def close(self):
+        """Releases this handle. The durable cursor is intentionally kept."""
+        self._store.close_subscription(self.name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def __repr__(self):
+        return "Subscription(name=%r)" % (self.name,)
 
 
 def load(path):

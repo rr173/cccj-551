@@ -122,6 +122,88 @@ tx[2] is pysos.WITHDRAWN  # True; the marker is distinct from JSON None
   are released even while the old view object remains open.
 
 
+Named audit subscriptions
+--------------------------
+
+The two auditor endpoints (one checking the program scheduling, the other the
+data corrections) may go offline for a whole show. A *named subscription* gives
+each of them an independent, durable reader position over the stream of
+confirmed commits, so neither ever misses an intermediate publish.
+
+```
+import pysos
+tx = pysos.TransactionalList('somefile')
+
+auditor = tx.subscribe('data-audit')   # first use anchors after the
+                                       # currently published state
+# ... edits happen, possibly while this process is away ...
+batch = auditor.read(limit=100)        # next whole records; reading moves nothing
+for record in batch.records:
+    handle(record)                     # audit the batch
+auditor.confirm(batch.token)           # durably confirm the batch boundary
+```
+
+Reopening the same name (in this process or a new one) resumes exactly where
+its last confirmation stopped, even after a `vacuum()` or a process restart:
+
+```
+tx.close()
+tx = pysos.TransactionalList('somefile')
+auditor = tx.subscribe('data-audit')   # resumes at the confirmed position
+```
+
+- One successful publish produces exactly one stream record; empty publishes,
+  conflicting publishes and repeated (idempotent) withdrawals produce none.
+- A publish record carries the items actually corrected with the data
+  confirmed by that publish, and, when the publish reordered the playlist, the
+  moved segment plus the **full order after the publish**. The reorder and the
+  corrections of one publish always appear in the same record.
+- Reads are batched by record count (`limit`); a record is never split across a
+  batch boundary. Records arrive in the list's actual commit order.
+- The stable item identity is used everywhere, so equal data or a moved
+  position never confuses two items.
+- Reading never advances progress. After processing a batch the auditor
+  confirms its opaque credential. Retrying the same confirmation moves nothing,
+  an older confirmation cannot roll the cursor backwards, and a credential
+  minted for another subscription name is rejected (`pysos.InvalidBatchError`).
+- A first permanent withdrawal is itself one record, naming the withdrawn item.
+  Once that withdrawal has been confirmed by a subscription, any later catch-up
+  of the item's *older* corrections returns only the stable id and
+  `"withdrawn": true` instead of the historical value; the record's place in
+  the stream, its reorder information and the other entries of the same publish
+  are all preserved.
+- Confirmations are fsynced before returning, so a sudden process exit after a
+  returned-success confirmation keeps it valid; a partially written cursor is
+  treated as the earliest position, so no record is ever skipped. A publish
+  that only reached disk partially stays invisible in both the list and the
+  stream.
+
+Record shapes:
+
+```
+# a successful publish
+{"type": "put", "seq": 7,
+ "corrections": [{"item": 3, "value": "A2"}],
+ "order": [4, 0, 3, 1, 2, 5],     # full playlist order after the publish
+ "moved": [3]}                     # only present when reordered
+
+# a first permanent withdrawal
+{"type": "withdraw", "seq": 8, "item": 3, "order": [4, 0, 3, 1, 2, 5]}
+```
+
+The dispatcher can keep publishing and confirming while a `vacuum()` runs.
+Vacuum compacts the event stream down to the **slowest** auditor: history that
+every subscription has confirmed is dropped and the disk space of the old data
+used only by that history is released, even if a subscriber is still offline
+and owes newer, unconfirmed commits. The current playlist, open edit views and
+every subscription's unconfirmed backlog stay readable throughout.
+
+The convenience methods are also available as `open_subscription`,
+`read_subscription`/`catch_up`/`pull`/`fetch`, `confirm_subscription`/`ack`,
+`subscription_cursor` and `subscriptions`; a `Subscription` handle exposes the
+same `read`/`confirm` operations and works as a context manager.
+
+
 Performance
 -----------
 
