@@ -491,13 +491,17 @@ class ConflictError(Exception):
         move: True if the staged reorder is no longer valid
         withdrawn_positions: positions whose items have been permanently
             withdrawn since the session opened
+        handed_over_positions: positions whose items have since been handed
+            over to the other hall of a paired TransactionalList
     """
 
-    def __init__(self, message, positions=(), move=False, withdrawn_positions=()):
+    def __init__(self, message, positions=(), move=False, withdrawn_positions=(),
+                 handed_over_positions=()):
         super().__init__(message)
         self.positions = tuple(positions)
         self.move = bool(move)
         self.withdrawn_positions = tuple(withdrawn_positions)
+        self.handed_over_positions = tuple(handed_over_positions)
 
 
 class SessionEndedError(Exception):
@@ -519,6 +523,35 @@ class InvalidBatchError(SubscriptionError):
     credential: retrying an older confirmation is a legal idempotent no-op.
     """
     pass
+
+
+class HandoverError(Exception):
+    """Base class for cross-hall handover (paired list) failures."""
+    pass
+
+
+class HandoverConflictError(HandoverError, ConflictError):
+    """A handover cannot be confirmed against the pair's current state.
+
+    The selected ticket is no longer in the source hall's current playlist
+    (for example it was already handed over through an older pair view, or a
+    later hand-back created a fresh entry instead of reviving the old one),
+    or it has been permanently withdrawn. The whole handover is rejected and
+    neither hall changes.
+
+    Because this is also a :class:`ConflictError`, existing callers that only
+    catch ``ConflictError`` keep working.
+    """
+    pass
+
+
+# Descriptive exception aliases for callers using other domain wording.
+PairHandoverError = HandoverError
+TransferError = HandoverError
+PairConflictError = HandoverConflictError
+HandoverRejected = HandoverConflictError
+TransferConflictError = HandoverConflictError
+PairHandoverConflictError = HandoverConflictError
 
 
 class Withdrawn:
@@ -653,6 +686,15 @@ _STREAM_HEADER = b"# PYSOS-STREAM v1\n"
 _STREAM_FILE = "stream"          # append-only, crc-framed record of every confirmed commit
 _STREAM_KEY_FILE = "stream.key"  # persistent secret signing batch credentials
 _SUBS_DIR = "subs"               # one cursor file per named subscription
+_SEQ_HWM_FILE = "seq.hwm"       # per-store high-water mark of journal seqs ever allocated
+_PAIR_LEDGER_FILE = "handovers"      # pair-level crc journal of confirmed handovers
+_PAIR_LEDGER_HEADER = b"# PYSOS-PAIR v1\n"
+_PAIR_DIR_PREFIX = ".pysos-pair-"    # default companion directory prefix
+# Journal/stream record types introduced by cross-hall handovers:
+#   xout: one item leaves this store (order is the full order after removal)
+#   xin : one new stable item enters this store at the tail (with its value ref)
+_XFER_OUT = "xout"
+_XFER_IN = "xin"
 
 
 def _write_all(fd, data):
@@ -769,7 +811,13 @@ def _validate_move(view_order, move, current_order):
         return current_order[0] == view_order[0]
     if gap == n:
         return current_order[-1] == view_order[-1]
-    left = current_order.index(view_order[gap - 1])
+    try:
+        left = current_order.index(view_order[gap - 1])
+    except ValueError:
+        # A member the move's gap neighbours referred to has since left the
+        # playlist (e.g. it was handed to the paired hall): the stale move is
+        # invalid and must surface as a conflict, not as an indexing error.
+        return False
     return left + 1 < len(current_order) and current_order[left + 1] == view_order[gap]
 
 
@@ -830,6 +878,15 @@ class TransactionalList:
         self._confirmed_withdrawn = {}
         self._stream_secret = b""
 
+        # Cross-hall handover support. ``_handed_out`` lists stable ids that
+        # left this store through a confirmed xout record (they never re-enter
+        # under the same id: a later hand-back allocates a fresh xin id).
+        # ``_all_item_ids`` is the union of base keys and every id ever
+        # introduced by an xin record, used to allocate collision-free new ids.
+        self._handed_out = set()
+        self._all_item_ids = set()
+        self._xfer_records = []
+
         if not os.path.exists(self.path):
             with io.open(self.path, "wb") as file:
                 file.write(List.START_FLAG)
@@ -837,6 +894,7 @@ class TransactionalList:
 
         base_refs = self._scan_base()     # item id -> (offset, length)
         items = set(base_refs)
+        self._all_item_ids = set(items)
         order = tuple(sorted(base_refs))
         values = {item: (_BASE_SEGMENT, offset, length)
                   for (item, (offset, length)) in base_refs.items()}
@@ -845,9 +903,27 @@ class TransactionalList:
         journal_path = self._journal_path()
         committed = []
         if os.path.exists(journal_path):
-            (order, values, seq, withdrawn,
-             committed) = self._replay(journal_path, order, values, items)
+            (order, values, seq, withdrawn, committed,
+             handed_out, all_item_ids,
+             xfer_records) = self._replay(journal_path, order, values, items)
             self._withdrawn = withdrawn
+            self._handed_out = handed_out
+            self._all_item_ids = all_item_ids
+            self._xfer_records = xfer_records
+
+        # A pair recovery may have rolled back an interrupted handover and
+        # stripped its journal records; the stripped records' seqs must never
+        # be reused (subscription cursors are seq based). Remember the high
+        # water mark of every seq ever written to this journal.
+        hwm_path = os.path.join(self._txn_dir, _SEQ_HWM_FILE)
+        if os.path.exists(hwm_path):
+            try:
+                with io.open(hwm_path, "rb") as hwm_file:
+                    hwm = int(hwm_file.read().strip())
+                if hwm > seq:
+                    seq = hwm
+            except (OSError, ValueError):
+                pass
 
         # Withdrawn items are never read as data again.  Dropping their
         # current value references also lets recovery garbage-collect pages
@@ -856,13 +932,13 @@ class TransactionalList:
             values.pop(item, None)
 
         # Open every segment referenced by the recovered state *before* the
-        # event stream is repaired: rebuilding a missing stream put event from
-        # the journal reads those very value segments back from disk.
+        # event stream is repaired: rebuilding a missing stream put/xin event
+        # from the journal reads those very value segments back from disk.
         referenced = {ref[0] for ref in values.values()}
         # journal records awaiting stream repair may also reference segments
         # that no longer belong to the current values map
         for record in committed:
-            if record["t"] == "put":
+            if record["t"] in ("put", _XFER_IN):
                 for ref in record["values"].values():
                     referenced.add(ref[0])
         for segment in referenced:
@@ -923,49 +999,75 @@ class TransactionalList:
                 offset += len(line)
         return refs
 
-    def _valid_record(self, record, items):
+    @staticmethod
+    def _refs_shape_ok(values):
+        if not isinstance(values, dict):
+            return False
+        for (item, ref) in values.items():
+            try:
+                int(item)
+            except (TypeError, ValueError):
+                return False
+            if not (isinstance(ref, list) and len(ref) == 3
+                    and isinstance(ref[0], str)
+                    and isinstance(ref[1], int) and not isinstance(ref[1], bool)
+                    and isinstance(ref[2], int) and not isinstance(ref[2], bool)):
+                return False
+        return True
+
+    def _valid_record(self, record, items=None):
+        """Shape validation for one journal record.
+
+        Membership/order consistency is checked contextually while replaying
+        because a paired handover changes the playlist membership: ``xout``
+        removes a stable id and ``xin`` introduces a fresh one (which need
+        not exist in the immutable base file). ``items``, when given, is the
+        currently known id universe and only used for the simple kinds.
+        """
         try:
             kind = record.get("t")
-            if kind not in ("snap", "put", "withdraw"):
+            if kind not in ("snap", "put", "withdraw", _XFER_OUT, _XFER_IN):
                 return False
             if not isinstance(record["seq"], int) or isinstance(record["seq"], bool):
                 return False
 
             if kind == "withdraw":
                 item = record.get("item")
-                if (not isinstance(item, int) or isinstance(item, bool)
-                        or item not in items):
+                if (not isinstance(item, int) or isinstance(item, bool)):
+                    return False
+                if items is not None and item not in items:
                     return False
                 return True
 
-            if not isinstance(record["order"], list) or set(record["order"]) != items:
+            if kind in (_XFER_OUT, _XFER_IN):
+                item = record.get("item")
+                if (not isinstance(item, int) or isinstance(item, bool)
+                        or not isinstance(record.get("tid"), int)
+                        or isinstance(record.get("tid"), bool)):
+                    return False
+                order = record.get("order")
+                if (not isinstance(order, list)
+                        or any(not isinstance(i, int) or isinstance(i, bool)
+                               for i in order)):
+                    return False
+                if kind == _XFER_IN and not self._refs_shape_ok(record.get("values")):
+                    return False
+                return True
+
+            if not isinstance(record["order"], list) or any(
+                    not isinstance(i, int) or isinstance(i, bool)
+                    for i in record["order"]):
                 return False
-            values = record["values"]
-            if not isinstance(values, dict):
+            if not self._refs_shape_ok(record["values"]):
                 return False
 
-            withdrawn = set()
             if "withdrawn" in record:
                 raw_withdrawn = record["withdrawn"]
                 if not isinstance(raw_withdrawn, list):
                     return False
                 for item in raw_withdrawn:
-                    if (not isinstance(item, int) or isinstance(item, bool)
-                            or item not in items):
+                    if not isinstance(item, int) or isinstance(item, bool):
                         return False
-                    withdrawn.add(item)
-
-            if kind == "snap":
-                expected_values = items - withdrawn
-                if {int(item) for item in values} != expected_values:
-                    return False
-            for (item, ref) in values.items():
-                if int(item) not in items:
-                    return False
-                if not (isinstance(ref, list) and len(ref) == 3
-                        and isinstance(ref[0], str)
-                        and isinstance(ref[1], int) and isinstance(ref[2], int)):
-                    return False
             return True
         except (KeyError, TypeError, ValueError):
             return False
@@ -974,13 +1076,19 @@ class TransactionalList:
         """Replays the journal and returns the recovered playlist state.
 
         The returned ``committed`` list additionally holds every valid
-        non-snapshot record (``put``/``withdraw``) in commit order; the
-        subscription event stream uses it to repair a tail lost in a crash.
+        non-snapshot record (``put``/``withdraw``/``xout``/``xin``) in commit
+        order; the subscription event stream uses it to repair a tail lost in
+        a crash. ``handed_out`` collects stable ids removed by xout records
+        and ``all_item_ids`` is the union of base ids and every id an xin
+        record ever introduced.
         """
         seq = 0
         valid_end = 0
         withdrawn = set()
         committed = []
+        handed_out = set()
+        all_item_ids = set(items)
+        active_order = tuple(order)
         with io.open(journal_path, "r+b") as file:
             while True:
                 line = file.readline()
@@ -990,31 +1098,82 @@ class TransactionalList:
                     valid_end += len(line)   # header / comment
                     continue
                 record = _decode_record(line)
-                if record is None or not self._valid_record(record, items):
+                if record is None or not self._valid_record(record, all_item_ids):
                     break   # incomplete or corrupted record: cut the log here
                 kind = record["t"]
                 if kind == "snap":
-                    order = tuple(record["order"])
-                    values = {int(item): tuple(ref)
-                              for (item, ref) in record["values"].items()}
-                    withdrawn = {int(item)
-                                  for item in record.get("withdrawn", ())}
+                    snap_order = tuple(int(i) for i in record["order"])
+                    snap_values = {int(item): tuple(ref)
+                                   for (item, ref) in record["values"].items()}
+                    snap_withdrawn = {int(item)
+                                      for item in record.get("withdrawn", ())}
+                    # A snapshot is authoritative for the live membership and
+                    # values; its non-withdrawn order items must own values.
+                    if set(snap_values) != set(snap_order) - snap_withdrawn:
+                        break
+                    order = snap_order
+                    values = snap_values
+                    withdrawn = snap_withdrawn
+                    active_order = snap_order
+                    handed_out = set()
+                    all_item_ids.update(snap_order)
+                    all_item_ids.update(snap_values)
+                    all_item_ids.update(withdrawn)
                     # a compact snapshot replaces all earlier journal history,
                     # so nothing before it can be needed to repair the stream
                     committed = []
                 elif kind == "withdraw":
-                    withdrawn.add(int(record["item"]))
+                    item = int(record["item"])
+                    if item not in active_order and item not in withdrawn:
+                        break
+                    withdrawn.add(item)
+                    all_item_ids.add(item)
                     committed.append(record)
-                else:
-                    order = tuple(record["order"])
+                elif kind == _XFER_OUT:
+                    item = int(record["item"])
+                    new_order = tuple(int(i) for i in record["order"])
+                    expected_order = tuple(x for x in active_order if x != item)
+                    # An xout removes exactly its (still present) item.
+                    if item not in active_order or new_order != expected_order:
+                        break
+                    active_order = new_order
+                    order = new_order
+                    values.pop(item, None)
+                    handed_out.add(item)
+                    all_item_ids.add(item)
+                    committed.append(record)
+                elif kind == _XFER_IN:
+                    item = int(record["item"])
+                    new_order = tuple(int(i) for i in record["order"])
+                    ref_map = {int(k): tuple(v)
+                               for (k, v) in record["values"].items()}
+                    expected_order = active_order + (item,)
+                    if (item in active_order or new_order != expected_order
+                            or set(ref_map) != {item}):
+                        break
+                    active_order = new_order
+                    order = new_order
+                    values[item] = ref_map[item]
+                    all_item_ids.add(item)
+                    committed.append(record)
+                else:   # put
+                    new_order = tuple(int(i) for i in record["order"])
+                    # Ordinary publishes never change membership; handover
+                    # membership changes use the dedicated xout/xin records.
+                    if set(new_order) != set(active_order):
+                        break
+                    order = new_order
                     for (item, ref) in record["values"].items():
                         values[int(item)] = tuple(ref)
+                        all_item_ids.add(int(item))
                     committed.append(record)
                 seq = record["seq"]
                 valid_end += len(line)
             # drop a partially written tail (interrupted publish/withdrawal)
             file.truncate(valid_end)
-        return (order, values, seq, withdrawn, committed)
+        return (order, values, seq, withdrawn, committed,
+                handed_out, all_item_ids,
+                [r for r in committed if r["t"] in (_XFER_OUT, _XFER_IN)])
 
     # ------------------------------------------------------------------
     # low level storage
@@ -1094,6 +1253,11 @@ class TransactionalList:
     #     "order":[...]}            the full playlist order after the publish
     #   {"t":"withdraw","seq":N,"item":id,"order":[...]}
     #                               first permanent withdrawal of one item
+    #   {"t":"xout","seq":N,"tid":T,"item":id,"role":"west","order":[...]}
+    #                               a paired handover removed this item
+    #   {"t":"xin","seq":N,"tid":T,"item":newid,"role":"east",
+    #    "origin":{"role":"west","item":oldid},"value":...,"order":[...]}
+    #                               a paired handover appended this fresh item
     #
     # Values are inlined so the stream stays self-contained: a vacuum may
     # delete the value segments referenced by the journal without touching
@@ -1152,6 +1316,35 @@ class TransactionalList:
         }
         return event
 
+    def _xfer_out_event_from_journal(self, record):
+        """Rebuilds a self-contained stream xout event from a journal record."""
+        return {
+            "t": _XFER_OUT,
+            "seq": record["seq"],
+            "tid": record.get("tid"),
+            "item": int(record["item"]),
+            "role": record.get("role"),
+            "order": [int(item) for item in record["order"]],
+        }
+
+    def _xfer_in_event_from_journal(self, record):
+        """Rebuilds a self-contained stream xin event, inlining the value."""
+        item = int(record["item"])
+        raw_ref = record["values"].get(str(item))
+        if raw_ref is None:
+            raw_ref = record["values"].get(item)
+        value = self._read_ref(tuple(raw_ref))
+        return {
+            "t": _XFER_IN,
+            "seq": record["seq"],
+            "tid": record.get("tid"),
+            "item": item,
+            "role": record.get("role"),
+            "origin": record.get("origin"),
+            "value": value,
+            "order": [int(i) for i in record["order"]],
+        }
+
     def _load_stream(self, committed):
         """Opens/repairs the event stream and indexes its crc-framed lines.
 
@@ -1179,7 +1372,7 @@ class TransactionalList:
                     if kind == "base":
                         base_seq = int(record["seq"])
                         index = []
-                    elif kind in ("put", "withdraw"):
+                    elif kind in ("put", "withdraw", _XFER_OUT, _XFER_IN):
                         offset = valid_end
                         index.append((offset, len(line), int(record["seq"])))
                     else:
@@ -1199,6 +1392,10 @@ class TransactionalList:
             for record in missing:
                 if record["t"] == "put":
                     event = self._put_record_from_journal(record)
+                elif record["t"] == _XFER_OUT:
+                    event = self._xfer_out_event_from_journal(record)
+                elif record["t"] == _XFER_IN:
+                    event = self._xfer_in_event_from_journal(record)
                 else:
                     event = {
                         "t": "withdraw",
@@ -1500,7 +1697,11 @@ class TransactionalList:
                 conflicting &= set(corrections)
 
             withdrawn_conflicts = set(corrections) & self._withdrawn
-            conflict_items = conflicting | withdrawn_conflicts
+            # An item handed over to the paired hall has left this playlist
+            # under its stable id forever. An old session that still stages a
+            # correction for it must fail the whole publish as a conflict.
+            handed_conflicts = set(corrections) & self._handed_out
+            conflict_items = conflicting | withdrawn_conflicts | handed_conflicts
             move_valid = (move is None
                           or _validate_move(base.order, move, current.order))
 
@@ -1509,6 +1710,8 @@ class TransactionalList:
                              if base.order[pos] in conflict_items]
                 withdrawn_positions = [pos for pos in session._corrections
                                        if base.order[pos] in withdrawn_conflicts]
+                handed_positions = [pos for pos in session._corrections
+                                    if base.order[pos] in handed_conflicts]
                 parts = []
                 correction_positions = [pos for pos in positions
                                         if base.order[pos] in conflicting]
@@ -1520,12 +1723,17 @@ class TransactionalList:
                     parts.append("item(s) at view position(s) %s have been "
                                  "permanently withdrawn"
                                  % ", ".join(map(str, withdrawn_positions)))
+                if handed_positions:
+                    parts.append("item(s) at view position(s) %s have been "
+                                 "handed over to the other hall"
+                                 % ", ".join(map(str, handed_positions)))
                 if not move_valid:
                     parts.append("the reorder no longer matches the current "
                                  "playlist order")
                 raise ConflictError("; ".join(parts),
                                     positions=positions, move=not move_valid,
-                                    withdrawn_positions=withdrawn_positions)
+                                    withdrawn_positions=withdrawn_positions,
+                                    handed_over_positions=handed_positions)
 
             seq = self._last_seq + 1
             segment_name = "seg-%d.data" % seq
@@ -1578,6 +1786,114 @@ class TransactionalList:
             self._append_stream_event(event)
 
             session._end()
+
+    # ------------------------------------------------------------------
+    # cross-hall handover local commits (driven by TransactionalPair)
+    # ------------------------------------------------------------------
+    #
+    # A handover is one coordinated pair operation. Each hall gets its own
+    # crash-safe journal record (xout on the source, xin on the destination)
+    # carrying the shared pair transfer id (tid); the pair ledger's handover
+    # record is the final commit marker. The helpers below apply one side of
+    # that protocol to this store. The caller (TransactionalPair) holds
+    # self._lock across the whole two-sided commit.
+
+    def _alloc_xfer_item_id(self):
+        """Allocates a stable id never used by this store.
+
+        Transferred-in entries live in their own id namespace: negative ids
+        starting at -1 and skipping every id already present in the base file
+        or seen in the journal (including ids of entries later handed back
+        out). The old source id is never reused, so a hand-back always
+        creates a fresh tail entry instead of reviving the original one.
+        """
+        used = self._all_item_ids
+        candidate = -1
+        while candidate in used:
+            candidate -= 1
+        used.add(candidate)
+        return candidate
+
+    def _commit_xfer_out(self, *, seq, tid, item, new_order, role):
+        """Durably removes ``item`` from this store's current playlist.
+
+        Appends the crc-protected xout journal record + fsync, advances the
+        in-memory version and emits the matching subscription stream event.
+        The caller holds ``self._lock``.
+        """
+        new_order = tuple(int(i) for i in new_order)
+        record = {
+            "t": _XFER_OUT,
+            "seq": int(seq),
+            "tid": int(tid),
+            "item": int(item),
+            "role": role,
+            "order": list(new_order),
+        }
+        self._append_record(record)
+
+        new_values = dict(self._current.values)
+        new_values.pop(int(item), None)
+        version = _Version(int(seq), new_order, new_values, frozenset())
+        self._versions.append(version)
+        self._current = version
+        self._last_seq = int(seq)
+        self._handed_out.add(int(item))
+        self._all_item_ids.add(int(item))
+
+        self._append_stream_event({
+            "t": _XFER_OUT,
+            "seq": int(seq),
+            "tid": int(tid),
+            "item": int(item),
+            "role": role,
+            "order": list(new_order),
+        })
+        return record
+
+    def _commit_xfer_in(self, *, seq, tid, item, value, origin, new_order,
+                        ref, role):
+        """Durably appends a transferred-in item at the tail.
+
+        ``ref`` is the ``(segment, offset, length)`` location of the carried
+        value already written to this store's segment. Appends the xin
+        journal record + fsync, advances the in-memory version and emits the
+        self-contained subscription stream event (value inlined). The caller
+        holds ``self._lock``.
+        """
+        new_order = tuple(int(i) for i in new_order)
+        segment_name, offset, length = ref
+        record = {
+            "t": _XFER_IN,
+            "seq": int(seq),
+            "tid": int(tid),
+            "item": int(item),
+            "role": role,
+            "origin": origin,
+            "order": list(new_order),
+            "values": {str(int(item)): [segment_name, int(offset), int(length)]},
+        }
+        self._append_record(record)
+
+        new_values = dict(self._current.values)
+        new_values[int(item)] = (segment_name, int(offset), int(length))
+        version = _Version(int(seq), new_order, new_values, frozenset())
+        self._versions.append(version)
+        self._current = version
+        self._last_seq = int(seq)
+        self._all_item_ids.add(int(item))
+
+        self._append_stream_event({
+            "t": _XFER_IN,
+            "seq": int(seq),
+            "tid": int(tid),
+            "item": int(item),
+            "role": role,
+            "origin": origin,
+            "value": value,
+            "order": list(new_order),
+        })
+        return record
 
     # ------------------------------------------------------------------
     # permanent withdrawal / tombstone
@@ -1676,6 +1992,16 @@ class TransactionalList:
                                     "position")
                 version = self._version_for_view(view)
                 item_id = self._position_in_version(version, position)
+
+            # Withdrawal keeps an item in the ordering; only a confirmed
+            # cross-hall handover removes an id from the current membership.
+            # Never tombstone an id that has already left this hall.
+            if item_id not in self._current.order:
+                raise ConflictError(
+                    "item %s is no longer present in this list: it has been "
+                    "handed over to the other hall; open a current pair view "
+                    "and select the entry there" % item_id,
+                    handed_over_positions=())
 
             if item_id not in self._withdrawn:
                 seq = self._last_seq + 1
@@ -1792,6 +2118,13 @@ class TransactionalList:
                 else:
                     corrections.append({"item": item, "value": entry[1]})
             event["corrections"] = corrections
+        elif event["t"] == _XFER_IN:
+            # The handover-in event inlines the carried value; once this
+            # subscription has confirmed the new item's withdrawal, the
+            # historical payload is redacted like any other correction.
+            if int(event["item"]) in confirmed_withdrawn:
+                event["value"] = {"item": int(event["item"]),
+                                  "withdrawn": True}
         return event
 
     @staticmethod
@@ -1802,6 +2135,22 @@ class TransactionalList:
         if event["t"] == "withdraw":
             return {"type": "withdraw", "seq": seq,
                     "item": int(event["item"]), "order": order}
+        if event["t"] == _XFER_OUT:
+            return {"type": "handover-out", "seq": seq,
+                    "tid": event.get("tid"),
+                    "item": int(event["item"]),
+                    "hall": event.get("role"),
+                    "order": order}
+        if event["t"] == _XFER_IN:
+            origin = event.get("origin") or {}
+            return {"type": "handover-in", "seq": seq,
+                    "tid": event.get("tid"),
+                    "item": int(event["item"]),
+                    "hall": event.get("role"),
+                    "origin_item": origin.get("item"),
+                    "origin_hall": origin.get("role"),
+                    "value": event.get("value"),
+                    "order": order}
         record = {"type": "put", "seq": seq,
                   "corrections": list(event["corrections"]),
                   "order": order}
@@ -2178,6 +2527,18 @@ class TransactionalList:
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
 
+    def pair_with(self, other, *, role="east", other_role="west", **kwargs):
+        """Pairs this list with ``other`` for cross-hall handovers.
+
+        Returns a :class:`TransactionalPair` adopting both already-open
+        instances. By default this list is the east hall and ``other`` the
+        west hall; pass ``role``/``other_role`` to relabel them.
+        """
+        if role == other_role:
+            raise ValueError("the two paired halls need distinct role labels")
+        return TransactionalPair(
+            self, other, east_name=role, west_name=other_role, **kwargs)
+
 
 class EditSession(collections.abc.Sequence):
     """One editing session on a TransactionalList.
@@ -2404,6 +2765,1172 @@ class Subscription:
 
     def __repr__(self):
         return "Subscription(name=%r)" % (self.name,)
+
+
+#=============================================================================
+# Paired lists and cross-hall handovers
+#=============================================================================
+#
+# A TransactionalPair opens *two already-used* TransactionalList files in one
+# process (the two halls, e.g. east and west) and coordinates tickets handed
+# between them.
+#
+# Read side: ``pair.view()`` returns a PairView whose two PairSideViews are
+# snapshots of both halls captured at one common instant (both store version
+# pointers are read under both commit locks). A side view is a ordinary ordered
+# read view: len/positional/slice reads, stable item ids and it is accepted by
+# the existing ``TransactionalList.withdraw(view, position)`` machinery.
+#
+# Write side: ``pair.handover(source_view, position)`` resolves the stable
+# item from the *source view's* order (so moving the ticket inside the source
+# after the view was opened does not change which ticket is selected), then,
+# under the pair lock and both store locks, re-validates against the current
+# source state and carries the item's *latest published* value:
+#   1. the value is written to a new segment page in the destination store;
+#   2. the source journal gets an ``xout`` record whose order is the source
+#      order with the item removed (relative order of every other item kept);
+#   3. the destination journal gets an ``xin`` record appending a brand new
+#      stable id at the tail (equal data stays an independent entry);
+#   4. the pair ledger gets the crc-protected ``handover`` commit record,
+#      which is the single marker that the whole transfer is durable.
+#
+# Crash recovery reopens the pair before its stores are constructed: a pair
+# ledger handover record is the commit marker. Transfer records in either
+# hall journal/stream whose tid has no committed pair record are orphans of an
+# interrupted handover and are stripped (the ticket stays with the source);
+# torn tails are truncated and a seq high-water mark prevents seq reuse.
+# Fully committed handovers (and every ordinary publish/correction) survive.
+
+PairEntry = collections.namedtuple(
+    "PairEntry", ("hall", "position", "item", "value"))
+# One ownership row: hall role, position in the snapshot, stable item id in
+# that hall's store, and the value read at snapshot time (possibly WITHDRAWN).
+
+
+class HandoverResult(dict):
+    """The durable outcome of one confirmed handover.
+
+    Works both as an attribute object (``result.destination_item``) and as a
+    mapping (``result["dest_item"]``). The canonical fields are:
+
+    ``tid``            pair transfer sequence / ledger id
+    ``source``/``destination``  role labels of the two halls
+    ``source_item``    stable id the ticket had in the source store
+    ``destination_item`` (``dest_item``)  fresh stable id in the receiver
+    ``value``          the latest published source data carried across
+    ``source_position``  position the caller selected in its source view
+    ``destination_position``  the appended entry's position in the receiver
+    ``source_seq``/``dest_seq``  journal seqs consumed in the two stores
+    ``record``         the full durable pair ledger record
+    """
+
+    def __init__(self, record, *, source_role, dest_role, source_path,
+                 dest_path, source_position, destination_position):
+        super().__init__()
+        new_item = int(record["dest_item"])
+        self.update({
+            "tid": int(record["tid"]),
+            "seq": int(record["seq"]),
+            "source": source_role,
+            "destination": dest_role,
+            "source_role": source_role,
+            "dest_role": dest_role,
+            "source_path": source_path,
+            "destination_path": dest_path,
+            "dest_path": dest_path,
+            "source_item": int(record["source_item"]),
+            "destination_item": new_item,
+            "dest_item": new_item,
+            "new_item": new_item,
+            "item": int(record["source_item"]),
+            "value": record.get("value"),
+            "source_position": source_position,
+            "destination_position": destination_position,
+            "dest_position": destination_position,
+            "source_seq": int(record["src_seq"]),
+            "dest_seq": int(record["dst_seq"]),
+            "record": record,
+        })
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError("HandoverResult has no attribute %r" % name)
+
+    def to_dict(self):
+        return dict(self)
+
+    def __repr__(self):
+        return ("HandoverResult(tid=%d, %s#%s -> %s#%s)"
+                % (self["tid"], self["source"], self["source_item"],
+                   self["destination"], self["destination_item"]))
+
+
+class PairSideView(collections.abc.Sequence):
+    """Read-only ordered snapshot of one hall inside a :class:`PairView`.
+
+    The view pins the captured ``_Version`` in its store's open-view set, so a
+    concurrent ``vacuum()`` migrates the ranges this snapshot still needs and
+    old views keep reading their original ownership and data. It supports
+    ``len``, indexing, slices, negative indexes and ``iter``; ``order`` and
+    ``item_ids`` expose the stable ids; ``withdraw(pos)`` delegates to the
+    store's permanent-withdrawal operation. ``handover(pos)`` is the
+    convenience form of ``pair.handover(self, pos)``.
+    """
+
+    def __init__(self, pair, role, store, version):
+        self._pair = pair
+        self._role = role
+        self._store = store
+        self._version = version
+        self._ended = False
+        # Participate in the store's version pinning / vacuum migration exactly
+        # like an EditSession (duck-typed via _version and _ended).
+        store._sessions.add(self)
+
+    # -- sequence reads --------------------------------------------------
+
+    def __len__(self):
+        return len(self._version.order)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[k] for k in range(*i.indices(len(self)))]
+        n = len(self)
+        if isinstance(i, bool) or not isinstance(i, int):
+            raise TypeError("playlist index must be an integer")
+        pos = i + n if i < 0 else i
+        if not 0 <= pos < n:
+            raise IndexError("hall view index out of range")
+        item = self._version.order[pos]
+        return self._store._read_version_item(self._version, item)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+    def __contains__(self, value):
+        return any(item_value == value for item_value in self)
+
+    # -- metadata --------------------------------------------------------
+
+    @property
+    def role(self):
+        """Role label of this hall (e.g. ``"west"``)."""
+        return self._role
+
+    @property
+    def hall(self):
+        return self._role
+
+    @property
+    def store(self):
+        """The backing :class:`TransactionalList`."""
+        return self._store
+
+    @property
+    def pair(self):
+        return self._pair
+
+    @property
+    def order(self):
+        """Tuple of stable item ids in this snapshot's order."""
+        return tuple(self._version.order)
+
+    @property
+    def item_ids(self):
+        return tuple(self._version.order)
+
+    def item_id_at(self, position):
+        """Stable item id at a (possibly negative) snapshot position."""
+        return self._store._position_in_version(self._version, position)
+
+    def entries(self):
+        """Yield :class:`PairEntry` rows for every position in the snapshot."""
+        for position, item in enumerate(self._version.order):
+            value = self._store._read_version_item(self._version, item)
+            yield PairEntry(self._role, position, int(item), value)
+
+    def inventory(self):
+        """Materialized tuple of :class:`PairEntry` rows."""
+        return tuple(self.entries())
+
+    # -- operations ------------------------------------------------------
+
+    def withdraw(self, pos=None, position=None, index=None):
+        """Permanently withdraw the item at this view's position."""
+        if pos is None:
+            pos = position if position is not None else index
+        if pos is None:
+            raise TypeError("withdraw() requires a position")
+        return self._store.withdraw(self, pos)
+
+    def is_withdrawn(self, pos):
+        return self._store.is_position_withdrawn(self, pos)
+
+    def handover(self, position=None, **kwargs):
+        """Hand the ticket at this snapshot's ``position`` to the other hall."""
+        if position is None:
+            raise TypeError("handover() requires a position")
+        return self._pair.handover(self, position, **kwargs)
+
+    transfer = handover
+    hand_over = handover
+    handover_item = handover
+    transfer_item = handover
+    move_item = handover
+    give = handover
+    relay = handover
+
+    def close(self):
+        """Releases this snapshot's pinning of the store versions."""
+        if not self._ended:
+            self._ended = True
+            self._store._session_ended(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def __repr__(self):
+        return "PairSideView(hall=%r, items=%d)" % (self._role, len(self))
+
+
+class PairView:
+    """One read-only view covering both halls at a common point in time.
+
+    Attributes ``east``/``west`` (or the configured role names) are
+    :class:`PairSideView` snapshots. Mapping access ``view["west"]`` and
+    integer access ``view[0]``/``view[1]`` also work, as does iterating the
+    two side views. ``view.handover(side_or_role, position)`` delegates to
+    the owning :class:`TransactionalPair`.
+    """
+
+    def __init__(self, pair, east_view, west_view):
+        self._pair = pair
+        self.east = east_view
+        self.west = west_view
+        self._sides = (east_view, west_view)
+        # Custom role names are exposed as attributes too.
+        setattr(self, pair._east_role, east_view)
+        setattr(self, pair._west_role, west_view)
+
+    @property
+    def pair(self):
+        return self._pair
+
+    @property
+    def sides(self):
+        return self._sides
+
+    def side(self, role):
+        return self._pair._side_view_for(self, role)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return self.side(key)
+        if isinstance(key, bool) or not isinstance(key, int):
+            raise TypeError("PairView key must be a hall role or 0/1")
+        if 0 <= key < len(self._sides):
+            return self._sides[key]
+        if -len(self._sides) <= key < 0:
+            return self._sides[key]
+        raise IndexError("pair side index out of range")
+
+    def __iter__(self):
+        return iter(self._sides)
+
+    def __len__(self):
+        return len(self._sides)
+
+    def entries(self):
+        """Yield every ownership row of both halls (east first, then west)."""
+        for side in self._sides:
+            for entry in side.entries():
+                yield entry
+
+    def inventory(self):
+        """``{role: (PairEntry, ...)}`` ownership of both halls at this instant."""
+        return {side.role: side.inventory() for side in self._sides}
+
+    def ownership(self):
+        return self.inventory()
+
+    def handover(self, source=None, position=None, **kwargs):
+        """Hand a ticket selected through one of this view's side views."""
+        return self._pair.handover(source, position, view=self, **kwargs)
+
+    transfer = handover
+
+    def close(self):
+        for side in self._sides:
+            side.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def __repr__(self):
+        return "PairView(east=%d items, west=%d items)" % (
+            len(self.east), len(self.west))
+
+
+class TransactionalPair:
+    """Pairs two used :class:`TransactionalList` stores for cross-hall handovers.
+
+    The first argument is the east hall and the second the west hall; each may
+    be a list file path (the pair opens its own ``TransactionalList``) or an
+    already-open ``TransactionalList`` instance. The pair keeps a small
+    crash-safe ledger in ``state_dir`` (by default a deterministic hidden
+    directory next to the two list files) that records every confirmed
+    handover and drives crash recovery.
+
+    Typical use::
+
+        pair = pysos.TransactionalPair("east.sos", "west.sos")
+        view = pair.view()                 # one common instant, both halls
+        print(list(view.west))             # duty officer checks both halls
+        result = pair.handover(view.west, 2)   # hand west position 2 to east
+        pair.close()
+
+    The object is thread-safe: ``view()`` and ``handover()`` are serialized at
+    the pair level and take both store locks in a fixed order. Ordinary
+    publishes, withdrawals and subscription traffic on either store keep
+    working through the returned ``east``/``west`` stores independently of the
+    pair lock.
+    """
+
+    def __init__(self, east=None, west=None, *, state_dir=None, pair_dir=None,
+                 directory=None, paths=None, east_name="east",
+                 west_name="west", roles=None, **_compat):
+        if paths is not None and east is None:
+            east = paths[0]
+            if west is None and len(paths) > 1:
+                west = paths[1]
+        if east is None and west is None:
+            raise TypeError(
+                "TransactionalPair requires two TransactionalList paths "
+                "(or instances): TransactionalPair(east, west)")
+        if west is None and isinstance(east, (tuple, list)) and len(east) == 2:
+            east, west = east[0], east[1]
+        if east is None or west is None:
+            raise TypeError("TransactionalPair requires both an east and a "
+                            "west list")
+        if roles is not None:
+            try:
+                east_name, west_name = roles
+            except (TypeError, ValueError):
+                raise TypeError("roles must be a (east_name, west_name) pair")
+
+        self._lock = threading.RLock()
+        self._closed = False
+        self._ledger_fd = None
+
+        self._east_role = str(east_name)
+        self._west_role = str(west_name)
+
+        east_path, east_store = self._normalize_side(east)
+        west_path, west_store = self._normalize_side(west)
+        if os.path.realpath(east_path) == os.path.realpath(west_path):
+            raise ValueError(
+                "a handover pair must use two distinct list files, got %r"
+                % east_path)
+        self._east_path = east_path
+        self._west_path = west_path
+
+        state_dir = state_dir if state_dir is not None else (
+            pair_dir if pair_dir is not None else directory)
+        auto_state_dir = state_dir is None
+        if state_dir is None:
+            state_dir = self._default_state_dir(east_path, west_path)
+        self._pair_dir = os.path.abspath(os.fspath(state_dir))
+        self._ledger_path = os.path.join(self._pair_dir, _PAIR_LEDGER_FILE)
+
+        # Durable pair history. Each committed handover is one crc line whose
+        # seq/tid is the pair-local monotonic transfer number.
+        self._handovers = []
+        self._last_tid = 0
+
+        try:
+            os.makedirs(self._pair_dir, exist_ok=True)
+        except OSError:
+            if not auto_state_dir:
+                raise
+            # The common parent may be unwritable in unusual layouts; keep
+            # the pair state next to the first list instead.
+            self._pair_dir = os.path.join(
+                os.path.dirname(east_path),
+                _PAIR_DIR_PREFIX + self._pair_key(east_path, west_path))
+            self._ledger_path = os.path.join(self._pair_dir, _PAIR_LEDGER_FILE)
+            os.makedirs(self._pair_dir, exist_ok=True)
+        self._load_ledger()
+        committed_tids = {int(rec["tid"]) for rec in self._handovers}
+
+        # Crash recovery happens BEFORE the stores replay their journals, so an
+        # interrupted two-sided transfer is rolled back to the source. Stores
+        # supplied by the caller are already live (and a same-process crash
+        # cannot leave an orphan), so their files are left untouched.
+        self._recover_store_files(east_path, committed_tids,
+                                   adopt=east_store is not None)
+        self._recover_store_files(west_path, committed_tids,
+                                   adopt=west_store is not None)
+
+        self._east = east_store or TransactionalList(east_path)
+        self._west = west_store or TransactionalList(west_path)
+        self._owned_east = east_store is None
+        self._owned_west = west_store is None
+        self._stores = {self._east_role: self._east,
+                        self._west_role: self._west}
+        self._paths = {self._east_role: east_path,
+                       self._west_role: west_path}
+        self._role_aliases = self._build_role_aliases()
+
+        logger.info("Opened transactional pair '%s' (%s) <-> '%s' (%s); "
+                    "%d confirmed handover(s)",
+                    east_path, self._east_role, west_path, self._west_role,
+                    len(self._handovers))
+
+    # ------------------------------------------------------------------
+    # construction / recovery
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_side(arg):
+        if isinstance(arg, TransactionalList):
+            return os.path.abspath(str(arg.path)), arg
+        if isinstance(arg, (str, os.PathLike)):
+            return os.path.abspath(os.fspath(arg)), None
+        raise TypeError(
+            "pair hall must be a list file path or a TransactionalList, "
+            "got %r" % type(arg).__name__)
+
+    @staticmethod
+    def _pair_key(east_path, west_path):
+        # Order-independent hash so swapping the positional arguments reopens
+        # the same pair ledger; role identity lives inside each record.
+        a = os.path.realpath(east_path)
+        b = os.path.realpath(west_path)
+        return hashlib.sha1(
+            ("%s\0%s" % tuple(sorted((a, b)))).encode("utf-8")
+        ).hexdigest()[:16]
+
+    @classmethod
+    def _default_state_dir(cls, east_path, west_path):
+        key = cls._pair_key(east_path, west_path)
+        a = os.path.realpath(east_path)
+        b = os.path.realpath(west_path)
+        try:
+            common = os.path.commonpath([os.path.dirname(a),
+                                         os.path.dirname(b)])
+        except ValueError:
+            common = os.path.dirname(a)
+        return os.path.join(common, _PAIR_DIR_PREFIX + key)
+
+    def _build_role_aliases(self):
+        aliases = {self._east_role: self._east_role,
+                   self._west_role: self._west_role,
+                   "east": self._east_role, "west": self._west_role,
+                   "东馆": self._east_role, "西馆": self._west_role,
+                   "dong": self._east_role, "xi": self._west_role,
+                   "left": self._east_role, "right": self._west_role,
+                   "first": self._east_role, "second": self._west_role,
+                   "a": self._east_role, "b": self._west_role,
+                   "0": self._east_role, "1": self._west_role}
+        return aliases
+
+    def _role_name(self, name):
+        if name is None:
+            raise TypeError("a hall role is required")
+        if isinstance(name, bool):
+            raise TypeError("hall role must be a string or 0/1")
+        if isinstance(name, int):
+            name = str(name)
+        text = str(name)
+        if text in self._role_aliases:
+            return self._role_aliases[text]
+        if text in self._stores:
+            return text
+        raise KeyError("unknown hall %r; this pair has roles %r"
+                       % (name, tuple(self._stores)))
+
+    def _opposite_role(self, role):
+        return self._west_role if role == self._east_role else self._east_role
+
+    def _role_for_store(self, store):
+        for role, tx in self._stores.items():
+            if store is tx:
+                return role
+        try:
+            target = os.path.realpath(str(getattr(store, "path", "")))
+        except (TypeError, OSError):
+            return None
+        for role, path in self._paths.items():
+            if os.path.realpath(path) == target:
+                return role
+        return None
+
+    @staticmethod
+    def _ordered_locks(stores):
+        ordered = sorted(stores, key=lambda tx: os.path.realpath(str(tx.path)))
+        return [tx._lock for tx in ordered]
+
+    def _load_ledger(self):
+        path = self._ledger_path
+        if not os.path.exists(path):
+            return
+        valid_end = 0
+        with io.open(path, "r+b") as file:
+            while True:
+                line = file.readline()
+                if line == b"":
+                    break
+                if line.startswith(b"#") and line.endswith(b"\n"):
+                    valid_end += len(line)
+                    continue
+                record = _decode_record(line)
+                if (record is None or record.get("t") != "handover"
+                        or not isinstance(record.get("tid"), int)
+                        or isinstance(record.get("tid"), bool)):
+                    break   # torn/unknown tail: cut the pair log here
+                self._handovers.append(record)
+                self._last_tid = max(self._last_tid, int(record["tid"]))
+                valid_end += len(line)
+            file.truncate(valid_end)
+
+    def _ensure_ledger(self):
+        if self._ledger_fd is None:
+            os.makedirs(self._pair_dir, exist_ok=True)
+            fd = os.open(self._ledger_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+            if os.path.getsize(self._ledger_path) == 0:
+                _write_all(fd, _PAIR_LEDGER_HEADER)
+                os.fsync(fd)
+                _fsync_dir(self._pair_dir)
+            self._ledger_fd = fd
+
+    def _append_ledger(self, record):
+        self._ensure_ledger()
+        _write_all(self._ledger_fd, _encode_record(record))
+        os.fsync(self._ledger_fd)
+
+    @staticmethod
+    def _strip_orphan_xfer_lines(file_path, committed_tids):
+        """Rewrites a journal/stream dropping uncommitted transfer records.
+
+        Returns ``(changed_or_truncated, max_seq_seen, dropped_segments)``.
+        Every crc-valid ``xout``/``xin`` line whose tid is absent from the
+        committed pair ledger is an in-flight handover orphan and is removed.
+        A torn final line stops the scan and is dropped by the rewrite.
+        """
+        if not os.path.exists(file_path):
+            return False, 0, set()
+        kept = []
+        max_seq = 0
+        dropped_segments = set()
+        changed = False
+        complete = True
+        with io.open(file_path, "rb") as source:
+            while True:
+                line = source.readline()
+                if line == b"":
+                    break
+                if line.startswith(b"#"):
+                    kept.append(line)
+                    continue
+                record = _decode_record(line)
+                if record is None:
+                    complete = False   # torn/corrupt tail: discard the rest
+                    break
+                seq = record.get("seq")
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    max_seq = max(max_seq, seq)
+                if (record.get("t") in (_XFER_OUT, _XFER_IN)
+                        and int(record.get("tid", -1)) not in committed_tids):
+                    changed = True
+                    if record.get("t") == _XFER_IN:
+                        for ref in (record.get("values") or {}).values():
+                            if isinstance(ref, list) and ref:
+                                dropped_segments.add(ref[0])
+                    continue
+                kept.append(line)
+        if changed or not complete:
+            tmp_path = file_path + ".pairtmp"
+            with io.open(tmp_path, "wb") as out:
+                out.writelines(kept)
+                out.flush()
+                os.fsync(out.fileno())
+            os.rename(tmp_path, file_path)
+            _fsync_dir(os.path.dirname(file_path))
+        return changed or not complete, max_seq, dropped_segments
+
+    @staticmethod
+    def _write_seq_hwm(txn_dir, max_seq):
+        if max_seq <= 0:
+            return
+        hwm_path = os.path.join(txn_dir, _SEQ_HWM_FILE)
+        old = 0
+        try:
+            with io.open(hwm_path, "rb") as file:
+                old = int(file.read().strip())
+        except (OSError, ValueError):
+            old = 0
+        if max_seq <= old:
+            return
+        tmp_path = hwm_path + ".tmp"
+        with io.open(tmp_path, "w", encoding="utf8") as file:
+            file.write(str(max_seq))
+            file.flush()
+            os.fsync(file.fileno())
+        os.rename(tmp_path, hwm_path)
+        _fsync_dir(txn_dir)
+
+    def _recover_store_files(self, list_path, committed_tids, adopt=False):
+        if adopt:
+            # The caller owns this live instance; no offline repair is needed
+            # in a same-process session (handovers are synchronous).
+            return
+        txn_dir = list_path + ".txn"
+        if not os.path.isdir(txn_dir):
+            return
+        for file_name in ("journal", _STREAM_FILE):
+            file_path = os.path.join(txn_dir, file_name)
+            _changed, max_seq, dropped_segments = self._strip_orphan_xfer_lines(
+                file_path, committed_tids)
+            if file_name == "journal":
+                self._write_seq_hwm(txn_dir, max_seq)
+            for segment in dropped_segments:
+                if segment != _BASE_SEGMENT and isinstance(segment, str) \
+                        and segment.startswith("seg-"):
+                    _silently_unlink(os.path.join(txn_dir, segment))
+
+    # ------------------------------------------------------------------
+    # public read side
+    # ------------------------------------------------------------------
+
+    def _ensure_open(self):
+        if self._closed:
+            raise ValueError("I/O operation on a closed TransactionalPair")
+        for tx in self._stores.values():
+            tx._ensure_open()
+
+    @property
+    def east(self):
+        """The east hall's :class:`TransactionalList` (first constructor arg)."""
+        return self._east
+
+    @property
+    def west(self):
+        """The west hall's :class:`TransactionalList` (second constructor arg)."""
+        return self._west
+
+    @property
+    def east_path(self):
+        return self._east_path
+
+    @property
+    def west_path(self):
+        return self._west_path
+
+    @property
+    def east_role(self):
+        """Role label of the first (east) hall."""
+        return self._east_role
+
+    @property
+    def west_role(self):
+        """Role label of the second (west) hall."""
+        return self._west_role
+
+    def view(self):
+        """Opens a :class:`PairView` at one common point in time.
+
+        Both hall version pointers are captured while holding both store
+        commit locks (acquired in a fixed path order), so a handover that
+        commits concurrently is visible in the view for neither hall or for
+        both: the selected ticket is never seen in both halls at once.
+        """
+        with self._lock:
+            self._ensure_open()
+            entries = list(self._stores.items())
+            locks = self._ordered_locks([tx for _role, tx in entries])
+            with locks[0], locks[1]:
+                snapshots = {role: tx._current for role, tx in entries}
+                east_view = PairSideView(
+                    self, self._east_role, self._east,
+                    snapshots[self._east_role])
+                west_view = PairSideView(
+                    self, self._west_role, self._west,
+                    snapshots[self._west_role])
+                return PairView(self, east_view, west_view)
+
+    snapshot = view
+    cross_view = view
+    pair_view = view
+    open_view = view
+    get_view = view
+    read_view = view
+
+    def side(self, role):
+        """Opens a fresh read-only :class:`PairSideView` for one hall."""
+        role_name = self._role_name(role)
+        with self._lock:
+            self._ensure_open()
+            tx = self._stores[role_name]
+            with tx._lock:
+                return PairSideView(self, role_name, tx, tx._current)
+
+    def _side_view_for(self, pair_view, role):
+        role_name = self._role_name(role)
+        for side in pair_view._sides:
+            if side._role == role_name or self._role_for_store(side._store) == role_name:
+                return side
+        raise KeyError("PairView has no hall %r" % role)
+
+    def inventory(self):
+        """Current ownership of both halls as ``{role: (PairEntry, ...)}``.
+
+        This opens a short-lived common-instant view and materializes the
+        values; for repeated checks keep a :class:`PairView` open instead.
+        """
+        view = self.view()
+        try:
+            return view.inventory()
+        finally:
+            view.close()
+
+    ownership = inventory
+    status = inventory
+
+    def handover_history(self):
+        """Tuple of durable pair ledger records (confirmed handovers)."""
+        with self._lock:
+            return tuple(dict(record) for record in self._handovers)
+
+    history = handover_history
+
+    @property
+    def handovers(self):
+        """Tuple of :class:`HandoverResult`-like durable records."""
+        return self.handover_history()
+
+    # ------------------------------------------------------------------
+    # public write side
+    # ------------------------------------------------------------------
+
+    def _resolve_source(self, source, position, *, view, role, item):
+        """Normalizes the many accepted source selections.
+
+        Returns ``(role, store, version, normalized_position_or_None,
+        explicit_item_or_None)``. The stable item is always resolved through
+        the opened source view's order, never through the current position.
+        """
+        explicit_item = None
+        if item is not None:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise TypeError("handover item id must be an integer")
+            explicit_item = int(item)
+
+        v = view if view is not None else source
+
+        # Explicit stable id: the hall comes from role/source/store.
+        if explicit_item is not None:
+            if role is not None:
+                r = self._role_name(role)
+            elif isinstance(v, str):
+                r = self._role_name(v)
+            elif isinstance(v, PairSideView):
+                r = self._role_for_store(v._store) or v._role
+                r = self._role_name(r)
+            elif isinstance(v, EditSession):
+                r = self._role_for_store(v._store)
+                if r is None:
+                    raise HandoverError("the edit session belongs to a list "
+                                        "that is not part of this pair")
+            elif isinstance(v, TransactionalList):
+                r = self._role_for_store(v)
+                if r is None:
+                    raise HandoverError("the TransactionalList is not one of "
+                                        "this pair's halls")
+            else:
+                r = self._east_role
+            return r, self._stores[r], self._stores[r]._current, None, explicit_item
+
+        if v is None:
+            raise TypeError(
+                "handover() requires an opened source view and a position, "
+                "e.g. pair.handover(pair_view.west, 2)")
+
+        if isinstance(v, str):
+            r = self._role_name(v)
+            tx = self._stores[r]
+            version = tx._current
+            pos = self._normalize_position(position, len(version.order))
+            return r, tx, version, pos, None
+
+        if isinstance(v, PairSideView):
+            r = self._role_for_store(v._store)
+            if r is None:
+                # A side view from another Pair on the same paths still works.
+                r = self._role_name(v._role)
+            if v._pair is not self and self._role_for_store(v._store) is None:
+                raise HandoverError("the source view does not belong to this pair")
+            pos = self._normalize_position(position, len(v._version.order))
+            return r, v._store, v._version, pos, None
+
+        if isinstance(v, PairView):
+            if role is None:
+                raise TypeError("pass a specific side view (view.east/view.west) "
+                                "or a hall role together with PairView")
+            r = self._role_name(role)
+            side = self._side_view_for(v, r)
+            pos = self._normalize_position(position, len(side._version.order))
+            return r, side._store, side._version, pos, None
+
+        if isinstance(v, EditSession):
+            r = self._role_for_store(v._store)
+            if r is None:
+                raise HandoverError("the edit session belongs to a list that "
+                                    "is not part of this pair")
+            pos = self._normalize_position(position, len(v._version.order))
+            return r, v._store, v._version, pos, None
+
+        if isinstance(v, TransactionalList):
+            r = self._role_for_store(v)
+            if r is None:
+                raise HandoverError("the TransactionalList is not one of this "
+                                    "pair's halls")
+            version = v._current
+            pos = self._normalize_position(position, len(version.order))
+            return r, v, version, pos, None
+
+        if isinstance(v, _Version):
+            for r, tx in self._stores.items():
+                if v is tx._current or v in tx._versions:
+                    pos = self._normalize_position(position, len(v.order))
+                    return r, tx, v, pos, None
+            raise HandoverError("the version does not belong to either hall")
+
+        raise TypeError(
+            "handover() source must be a PairSideView, PairView, EditSession, "
+            "TransactionalList or hall role string; got %r" % type(v).__name__)
+
+    @staticmethod
+    def _normalize_position(position, n):
+        if position is None:
+            raise TypeError("handover() requires a position in the source view")
+        if isinstance(position, bool) or not isinstance(position, int):
+            raise TypeError("handover position must be an integer")
+        pos = position + n if position < 0 else position
+        if not 0 <= pos < n:
+            raise IndexError("source view position %r is out of range for a "
+                              "view of %d item(s)" % (position, n))
+        return pos
+
+    def handover(self, source=None, position=None, *extra_positional,
+                 view=None, pos=None, index=None, destination=None, dest=None,
+                 to=None, role=None, item=None, **_compat):
+        """Hands one ticket from the source hall to the other hall.
+
+        The ticket is selected by ``source`` (an opened :class:`PairSideView`
+        such as ``pair.view().west``, an :class:`EditSession`, a hall role
+        string or a store) and ``position`` interpreted in that source view's
+        order. The stable item is resolved from the view, but the commit
+        re-validates current ownership and carries the item's newest
+        published value.
+
+        Accepted call shapes include ``pair.handover(view.west, 2)``,
+        ``pair.handover("west", 2)``, ``pair.handover(pair_view, "west", 2)``
+        and keyword forms ``pair.handover(source=..., position=...)``.
+
+        On success the source current order loses exactly that item, the
+        receiver appends one fresh entry at its tail, all other relative
+        orders are unchanged, and a :class:`HandoverResult` is returned. A
+        repeated handover through a stale position (or a withdrawn ticket)
+        raises :class:`HandoverConflictError` (a :class:`ConflictError`).
+        """
+        # Support handover(pair_view, "<role>", position).
+        if isinstance(position, str) and extra_positional:
+            role = role or position
+            position = extra_positional[0]
+        elif extra_positional and position is None:
+            position = extra_positional[0]
+
+        with self._lock:
+            self._ensure_open()
+            if position is None:
+                position = pos if pos is not None else index
+
+            (src_role, src_tx, version, view_position,
+             explicit_item) = self._resolve_source(
+                source, position, view=view, role=role, item=item)
+
+            dst_role = self._opposite_role(src_role)
+            target = destination if destination is not None else (
+                dest if dest is not None else to)
+            if target is not None:
+                dst_role = self._role_name(target)
+                if dst_role == src_role:
+                    raise ValueError(
+                        "handover source and destination must be different halls")
+            dst_tx = self._stores[dst_role]
+
+            locks = self._ordered_locks([src_tx, dst_tx])
+            with locks[0], locks[1]:
+                current = src_tx._current
+                if explicit_item is not None:
+                    item_id = explicit_item
+                else:
+                    item_id = src_tx._position_in_version(version, view_position)
+
+                # Commit-time ownership checks. Membership in the source's
+                # current order is the authoritative "still in this hall"
+                # test: a prior handover removed the id (and a hand-back
+                # added a different fresh id, never reviving this one).
+                if item_id not in current.order:
+                    raise HandoverConflictError(
+                        "the selected ticket %s is no longer in the %s hall: "
+                        "it has already been handed over or returned under a "
+                        "new entry; select it through a current pair view"
+                        % (item_id, src_role))
+                if item_id in src_tx._withdrawn:
+                    raise HandoverConflictError(
+                        "ticket %s in the %s hall has been permanently "
+                        "withdrawn and cannot be handed over"
+                        % (item_id, src_role))
+
+                # Carry the LATEST published data, not the stale view value.
+                latest = src_tx._read_version_item(current, item_id)
+                if latest is WITHDRAWN:
+                    raise HandoverConflictError(
+                        "ticket %s in the %s hall is withdrawn"
+                        % (item_id, src_role))
+
+                tid = self._last_tid + 1
+                src_seq = src_tx._last_seq + 1
+                dst_seq = dst_tx._last_seq + 1
+                new_item = dst_tx._alloc_xfer_item_id()
+
+                src_order = tuple(x for x in current.order if x != item_id)
+                dst_order = tuple(dst_tx._current.order) + (new_item,)
+                if len(src_order) != len(current.order) - 1:
+                    raise HandoverConflictError(
+                        "internal error: item %s not found in source order"
+                        % item_id)
+
+                # Step 1: durable data page in the receiver's segment store.
+                segment_name = "seg-%d.data" % dst_seq
+                refs = dst_tx._write_segment(
+                    segment_name, [(new_item, latest)])
+                ref = refs[new_item]
+
+                origin = {"role": src_role,
+                          "path": self._paths[src_role],
+                          "item": item_id}
+
+                # Steps 2-3: the two local journal commits + stream events.
+                src_record = src_tx._commit_xfer_out(
+                    seq=src_seq, tid=tid, item=item_id,
+                    new_order=src_order, role=src_role)
+                dst_record = dst_tx._commit_xfer_in(
+                    seq=dst_seq, tid=tid, item=new_item, value=latest,
+                    origin=origin, new_order=dst_order, ref=ref,
+                    role=dst_role)
+
+                # Step 4: the pair ledger commit marker. Once this line is
+                # fsynced the whole handover is durable; a crash before it
+                # leaves only orphans that pair recovery rolls back.
+                ledger_record = {
+                    "t": "handover",
+                    "seq": tid,
+                    "tid": tid,
+                    "east_path": self._east_path,
+                    "west_path": self._west_path,
+                    "source_role": src_role,
+                    "dest_role": dst_role,
+                    "source_path": self._paths[src_role],
+                    "dest_path": self._paths[dst_role],
+                    "source_item": item_id,
+                    "dest_item": new_item,
+                    "value": latest,
+                    "src_seq": src_seq,
+                    "dst_seq": dst_seq,
+                    "src_order": list(src_order),
+                    "dst_order": list(dst_order),
+                    "src_record": src_record,
+                    "dst_record": dst_record,
+                }
+                self._append_ledger(ledger_record)
+
+                self._last_tid = tid
+                self._handovers.append(ledger_record)
+                logger.info(
+                    "Handed ticket %s (%s) -> %s as new item %s (tid %d)",
+                    item_id, src_role, dst_role, new_item, tid)
+
+                return HandoverResult(
+                    ledger_record,
+                    source_role=src_role, dest_role=dst_role,
+                    source_path=self._paths[src_role],
+                    dest_path=self._paths[dst_role],
+                    source_position=view_position,
+                    destination_position=len(dst_order) - 1)
+
+    # Descriptive aliases for callers using different domain wording.
+    transfer = handover
+    hand_over = handover
+    handover_item = handover
+    transfer_item = handover
+    transfer_ticket = handover
+    handover_ticket = handover
+    move_item = handover
+    move_ticket = handover
+    move_to_other_hall = handover
+    move_to_other = handover
+    pass_to_other_hall = handover
+    send_to_other = handover
+    cross_handover = handover
+    dispatch = handover
+    give_to_other = handover
+    relay = handover
+    assign = handover
+
+    # ------------------------------------------------------------------
+    # storage maintenance / lifecycle
+    # ------------------------------------------------------------------
+
+    def vacuum(self, role=None, progress=None):
+        """Runs ``vacuum()`` on one hall (``role``) or both halls in order.
+
+        Handover and correction threads keep working while either hall's
+        vacuum is copying; the pair lock is never held during a vacuum's
+        long copy phase. Returns the list of vacuum results (``None``).
+        """
+        if role is None:
+            roles = list(self._stores)
+        else:
+            roles = [self._role_name(role)]
+        results = []
+        for role_name in roles:
+            results.append(self._stores[role_name].vacuum(progress=progress))
+        return results
+
+    def close(self):
+        """Closes the pair ledger and any stores the pair opened itself."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._ledger_fd is not None:
+                _silently_close(self._ledger_fd)
+                self._ledger_fd = None
+            if self._owned_east:
+                self._east.close()
+            if self._owned_west:
+                self._west.close()
+            logger.info("Closed transactional pair '%s'", self._pair_dir)
+
+    def __enter__(self):
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    @classmethod
+    def open(cls, east=None, west=None, **kwargs):
+        """Factory-style constructor: ``TransactionalPair.open(east, west)``."""
+        return cls(east, west, **kwargs)
+
+    def __repr__(self):
+        return "TransactionalPair(east=%r, west=%r, handovers=%d)" % (
+            self._east_path, self._west_path, len(self._handovers))
+
+
+# Public names and aliases for the paired-handover interface.
+Pair = TransactionalPair
+CrossHall = TransactionalPair
+CrossTransactionalList = TransactionalPair
+TransactionalCrossList = TransactionalPair
+HandoverPair = TransactionalPair
+HandoverCoordinator = TransactionalPair
+PairCoordinator = TransactionalPair
+ListPair = TransactionalPair
+DualTransactionalList = TransactionalPair
+CrossList = TransactionalPair
+PairedLists = TransactionalPair
+BuildingPair = TransactionalPair
+HallPair = TransactionalPair
+CrossHallPair = TransactionalPair
+TwoHalls = TransactionalPair
+PairOfLists = TransactionalPair
+
+PairSnapshot = PairView
+CrossView = PairView
+CrossSnapshot = PairView
+TwoHallView = PairView
+PairSnapshotView = PairView
+HallView = PairSideView
+SideView = PairSideView
+PairHallView = PairSideView
+
+
+def open_pair(east=None, west=None, *args, **kwargs):
+    """Opens two used transactional lists as a :class:`TransactionalPair`.
+
+    Accepts ``open_pair(east_path, west_path)``,
+    ``open_pair(east=..., west=...)`` or ``open_pair((east, west))``.
+    """
+    if west is None and args:
+        west = args[0]
+    if east is None and isinstance(west, (tuple, list)) and len(west) == 2:
+        east, west = west[0], west[1]
+    return TransactionalPair(east, west, **kwargs)
+
+
+pair_open = open_pair
+open_transactional_pair = open_pair
+open_handover_pair = open_pair
+open_cross_hall = open_pair
+create_pair = open_pair
+pair_lists = open_pair
+open_cross_list = open_pair
+cross_pair = open_pair
+open_hall_pair = open_pair
+connect_pair = open_pair
+pair = open_pair
+
+
+def handover(source=None, position=None, *extra_args, pair=None, **kwargs):
+    """Functional entry point for a handover.
+
+    Supported forms::
+
+        pysos.handover(pair_view.west, 2)          # the side view carries its pair
+        pysos.handover(pair, pair_view.west, 2)   # explicit pair
+        pysos.handover("west", 2, pair=pair)       # role string + pair
+        pysos.handover(pair, "west", 2)
+
+    The first form works because a :class:`PairSideView` carries its owning
+    pair.
+    """
+    if pair is None and isinstance(source, TransactionalPair):
+        # pysos.handover(pair, source_view_or_role, position)
+        pair = source
+        source = position
+        position = extra_args[0] if extra_args else None
+        extra_args = extra_args[1:]
+    if pair is None:
+        pair = getattr(source, "_pair", None)
+    if pair is None:
+        raise TypeError(
+            "pysos.handover() needs a PairSideView (which carries its pair) "
+            "or an explicit pair= argument")
+    return pair.handover(source, position, *extra_args, **kwargs)
 
 
 def load(path):

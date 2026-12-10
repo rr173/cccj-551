@@ -204,6 +204,105 @@ The convenience methods are also available as `open_subscription`,
 same `read`/`confirm` operations and works as a context manager.
 
 
+Paired halls and cross-list handovers (`TransactionalPair`)
+----------------------------------------------------------
+
+Two `TransactionalList`s that manage two buildings (for example an east and a
+west hall) can be opened *as a pair* in one process. The pair adds a
+same-instant read view covering both lists and a crash-safe handover of one
+ticket from one hall to the other:
+
+```
+import pysos
+
+pair = pysos.TransactionalPair("east.sos", "west.sos")
+# also available as pysos.Pair(...) or pysos.open_pair(...)
+
+view = pair.view()          # one point in time for BOTH halls
+len(view.east)              # east read-only snapshot (a PairSideView)
+len(view.west)               # west read-only snapshot
+view.west[2]                # positional / slice reads work as in a session
+view.west.item_ids          # stable item ids in the snapshot order
+view.inventory()            # {"east": [PairEntry...], "west": [PairEntry...]}
+
+# The duty officer picks the ticket through the opened source view and a
+# position in it -- exactly like tx.withdraw(view, position).
+result = pair.handover(view.west, 2)   # west position 2 -> east
+print(result)
+# HandoverResult(tid=1, west#2 -> east#-1)
+result.source_item          # stable id the ticket had in the source (2)
+result.destination_item     # fresh stable id assigned in the receiver (-1)
+result.value                # the newest published source data carried across
+result.destination_position # the appended tail position in the receiver
+pair.close()
+```
+
+`pair.east`/`pair.west` are the ordinary `TransactionalList` instances, so all
+existing editing, withdrawal, subscription and `vacuum()` semantics keep
+working per hall. The pair also accepts already-open instances
+(`pysos.Pair(east_tx, west_tx)`), custom role labels
+(`TransactionalPair(a, b, roles=("东馆", "西馆"))`; role strings `"east"`/
+`"west"`/`"东馆"`/`"西馆"` and `view["西馆"]` all resolve), and
+`east_tx.pair_with(west_tx)`. Method/constructor aliases include
+`Pair`, `CrossHall`, `HandoverPair`, `open_pair`, `pair.transfer(...)`,
+`side_view.handover(pos)` and the functional `pysos.handover(view.west, 2)`.
+
+Handover semantics and guarantees:
+
+- The ticket is resolved from the **opened source view's** order and position,
+  so moving the ticket inside the source after the view was opened does not
+  select a different item. At commit time the pair re-checks that the item is
+  still in the source's current playlist and not permanently withdrawn, then
+  carries the item's **latest published data** (including corrections and
+  reorders that happened after the view).
+- On confirmation the original stable id is removed from the source's current
+  order and one **fresh stable id** is appended at the receiver's tail. The
+  relative order of every other entry in both halls is unchanged; two entries
+  with identical content remain independent items.
+- An already handed-out id can never be handed again through an old view
+  position: the commit raises `pysos.HandoverConflictError` (which is also a
+  `pysos.ConflictError`). A later hand-back creates another fresh tail entry
+  in the original hall; the original entry never becomes active again.
+- An edit session opened in the source hall before the handover that stages a
+  correction for the handed-out item fails its whole `publish()` with
+  `pysos.ConflictError` (the exception's `handed_over_positions` lists the
+  conflicting view positions); nothing is applied and the session stays open
+  to re-stage and retry.
+- A `pair.view()` captures both hall version pointers under both store commit
+  locks while serialized with handovers, so a view taken concurrently with a
+  handover sees the ticket in exactly one hall, before or after the transfer.
+  Earlier views keep reading their then-current ownership and data; the pair
+  side views participate in vacuum pinning/migration just like edit sessions,
+  and the permanent-withdrawal rule still applies globally per hall.
+- Handovers stay possible while either hall runs `vacuum()`: the vacuum copy
+  phase does not hold the store commit lock, and the pair never holds its lock
+  across a vacuum. Concurrent ordinary publishes, corrections and subscription
+  confirms on both halls work as before; `pair.vacuum("east")` vacuums one
+  hall and `pair.vacuum()` both.
+- Each side records its own crc-framed `xout`/`xin` journal record (with the
+  shared transfer id) and a matching subscription stream event
+  (`"type": "handover-out"` / `"handover-in"`, the latter inlining the carried
+  value), so each hall's named auditors keep their durable catch-up/confirm
+  semantics. The pair additionally keeps a small crash-safe ledger
+  (`<common-dir>/.pysos-pair-<hash>/handovers` by default, or `state_dir=`).
+  The ledger's `handover` record is the single whole-transfer commit marker,
+  written only after both hall journal commits are fsynced.
+
+Crash recovery:
+
+- Reopening the pair scans the ledger and both hall journals/streams *before*
+  the stores replay. A transfer whose pair commit marker is missing (a crash at
+  any point of the two-sided write, including a torn final record or a
+  partially written data page) is treated as in-flight: its orphan `xout`/
+  `xin` records and data pages are stripped/reclaimed, a seq high-water mark
+  prevents sequence reuse, and the ticket remains handled by the source hall.
+- Every ledger-confirmed handover, together with all ordinary publishes and
+  corrections, is preserved across a sudden process exit; the duty officer can
+  reopen the pair, check both halls, hand tickets over and vacuum again. The
+  two halls may have been vacuumed at different times; compact snapshots and
+  the pair recovery compose correctly.
+
+
 Performance
 -----------
 
